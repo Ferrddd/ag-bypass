@@ -351,9 +351,11 @@ def _ide_js_targets(base_dir: Path) -> list[Path]:
 
 
 def _app_bundle_targets(app_dir: Path) -> list[Path]:
-    """Return patchable targets inside a macOS .app bundle."""
+    """Return all patchable targets inside a macOS .app bundle."""
     contents = app_dir / "Contents"
     macos_dir = contents / "MacOS"
+    targets: list[Path] = []
+    seen: set[Path] = set()
 
     mach = platform.machine().lower()
     ls_names = (
@@ -363,16 +365,14 @@ def _app_bundle_targets(app_dir: Path) -> list[Path]:
     )
     ls_dir = contents / "Resources" / "app" / "extensions" / "antigravity" / "bin"
     bin_dir = contents / "Resources" / "app" / "bin"
-    priority_1 = (
-        [contents / "Resources" / "bin" / "language_server"]
-        + [ls_dir / name for name in ls_names]
-        + [bin_dir / name for name in ("antigravity", "agy")]
-    )
-    if ls := _first_existing_file(priority_1):
-        return [ls]
+    for cand in [contents / "Resources" / "bin" / "language_server"] + [ls_dir / name for name in ls_names] + [bin_dir / name for name in ("antigravity", "agy")]:
+        _add_unique_file(targets, seen, cand)
 
-    if js_targets := _ide_js_targets(contents):
-        return js_targets
+    for jt in _ide_js_targets(contents):
+        _add_unique_file(targets, seen, jt)
+
+    if targets:
+        return targets
 
     fallback: list[Path] = []
     plist_path = contents / "Info.plist"
@@ -394,14 +394,15 @@ def _app_bundle_targets(app_dir: Path) -> list[Path]:
 
 
 def _linux_dir_targets(base_dir: Path) -> list[Path]:
-    """Return patchable targets inside a Linux Antigravity installation directory."""
-    if ls := _first_existing_file([
-        base_dir / "resources" / "bin" / "language_server",
-        base_dir / "language_server",
-    ]):
-        return [ls]
-    if js_targets := _ide_js_targets(base_dir):
-        return js_targets
+    """Return all patchable targets inside a Linux Antigravity installation directory."""
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    for cand in (base_dir / "resources" / "bin" / "language_server", base_dir / "language_server"):
+        _add_unique_file(targets, seen, cand)
+    for jt in _ide_js_targets(base_dir):
+        _add_unique_file(targets, seen, jt)
+    if targets:
+        return targets
     if fb := _first_existing_file([
         base_dir / name for name in ("agy", "Antigravity", "antigravity", "Antigravity IDE", "antigravity-ide", "Electron")
     ]):
@@ -410,22 +411,37 @@ def _linux_dir_targets(base_dir: Path) -> list[Path]:
 
 
 def _resolve_linux_targets(path: Path) -> list[Path]:
-    """Resolve a CLI/desktop binary or wrapper symlink to language_server or Antigravity IDE JS targets."""
+    """Resolve a CLI/desktop binary or wrapper symlink to all language_server and IDE JS targets."""
     try:
         rp = path.resolve()
         if not rp.is_file():
             return []
+        targets: list[Path] = []
+        seen: set[Path] = set()
         roots = [rp.parent]
         if rp.parent.name == "bin":
             roots.append(rp.parent.parent)
         for root in roots:
-            if ls := _first_existing_file([root / "resources" / "bin" / "language_server"]):
-                return [ls]
-            if js_targets := _ide_js_targets(root):
-                return js_targets
-        return [rp]
+            _add_unique_file(targets, seen, root / "resources" / "bin" / "language_server")
+            for jt in _ide_js_targets(root):
+                _add_unique_file(targets, seen, jt)
+        return targets or [rp]
     except Exception:
         return []
+
+
+def _which_all(name: str) -> list[Path]:
+    """Return first match from shutil.which(name) plus any additional PATH matches."""
+    first = shutil.which(name)
+    if not first:
+        return []
+    hits: list[Path] = []
+    seen: set[Path] = set()
+    _add_unique_file(hits, seen, Path(first))
+    for pdir in os.environ.get("PATH", "").split(os.pathsep):
+        if pdir:
+            _add_unique_file(hits, seen, Path(pdir) / name)
+    return hits
 
 
 def find_binaries(configured: str | None = "auto") -> list[Path]:
@@ -462,19 +478,26 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
     cli_cands.extend([
         home / "Library/Application Support/antigravity/bin/agy",
         Path("/opt/homebrew/bin/agy"),
-        Path("/usr/local/bin/agy"), Path("/usr/bin/agy"), Path("/opt/antigravity/bin/agy"), Path("/opt/agy/agy"),
+        Path("/usr/local/bin/agy"), Path("/usr/bin/agy"), Path("/opt/antigravity/bin/agy"), Path("/opt/agy/bin/agy"), Path("/opt/agy/agy"),
     ])
-    if w := shutil.which("agy"):
-        cli_cands.append(Path(w))
+    cli_cands.extend(_which_all("agy"))
     for c in cli_cands:
         _add_unique_file(found, seen, c)
 
-    # 2. macOS GUI .app bundles
+    # 2. macOS GUI .app bundles (fixed names first, plus any *antigravity*.app)
     seen_apps: set[Path] = set()
     app_roots = list(dict.fromkeys([_cur_sys_apps(), home / "Applications", Path.home() / "Applications"]))
     for root in app_roots:
-        for app_name in _MACOS_APP_NAMES:
-            app_dir = root / app_name
+        app_dirs = [root / app_name for app_name in _MACOS_APP_NAMES]
+        if root.is_dir():
+            try:
+                app_dirs.extend(
+                    p for p in sorted(root.iterdir())
+                    if p.suffix == ".app" and "antigravity" in p.name.lower()
+                )
+            except Exception:
+                pass
+        for app_dir in app_dirs:
             if app_dir.is_dir():
                 try:
                     resolved_app = app_dir.resolve()
@@ -489,10 +512,15 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
     desktop_dirs = [
         Path("/usr/share/antigravity"),
         Path("/opt/antigravity"),
+        Path("/opt/Antigravity"),
         Path("/usr/share/antigravity-ide"),
         Path("/opt/antigravity-ide"),
         Path("/opt/Antigravity IDE"),
+        Path("/usr/local/antigravity"),
+        Path("/usr/local/antigravity-ide"),
+        home / ".local/share/antigravity",
         home / ".local/share/antigravity-ide",
+        home / "Antigravity",
         home / "Antigravity IDE",
     ]
     for desktop_dir in desktop_dirs:
@@ -507,8 +535,7 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
         Path("/usr/bin/antigravity-ide"),
     ]
     for name in ("antigravity", "Antigravity", "antigravity-ide", "Antigravity IDE"):
-        if w := shutil.which(name):
-            gui_cands.append(Path(w))
+        gui_cands.extend(_which_all(name))
     for c in gui_cands:
         for resolved in _resolve_linux_targets(c):
             _add_unique_file(found, seen, resolved)

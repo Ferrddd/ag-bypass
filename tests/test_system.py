@@ -309,11 +309,18 @@ class TestPatcher(unittest.TestCase):
         from unittest.mock import patch
 
         home = self.temp_path / "home"
+        local_agy = home / ".local" / "bin" / "agy"
+        local_agy.parent.mkdir(parents=True, exist_ok=True)
+        local_agy.write_bytes(b"LOCAL_ineligible_CLI")
         gemini_agy = home / ".gemini" / "bin" / "agy"
         gemini_agy.parent.mkdir(parents=True, exist_ok=True)
         gemini_agy.write_bytes(b"AGY_ineligible_CLI")
 
         apps_dir = self.temp_path / "Applications"
+        gui_app = apps_dir / "Antigravity.app" / "Contents" / "Resources" / "bin" / "language_server"
+        gui_app.parent.mkdir(parents=True, exist_ok=True)
+        gui_app.write_bytes(b"GUI_ineligible_LS")
+
         ide_app = apps_dir / "Antigravity IDE.app" / "Contents"
         (ide_app / "MacOS").mkdir(parents=True, exist_ok=True)
         (ide_app / "MacOS" / "Electron").write_bytes(b"ineligible_decoy_request_probability")
@@ -328,6 +335,9 @@ class TestPatcher(unittest.TestCase):
         (linux_ide / "bin").mkdir(parents=True, exist_ok=True)
         linux_launcher = linux_ide / "bin" / "antigravity-ide"
         linux_launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        linux_ls = linux_ide / "resources" / "bin" / "language_server"
+        linux_ls.parent.mkdir(parents=True, exist_ok=True)
+        linux_ls.write_bytes(b"LIN_ineligible_LS")
         linux_main = linux_ide / "resources" / "app" / "out" / "main.js"
         linux_ext = linux_ide / "resources" / "app" / "extensions" / "agy" / "dist" / "extension.js"
         linux_main.parent.mkdir(parents=True, exist_ok=True)
@@ -341,14 +351,11 @@ class TestPatcher(unittest.TestCase):
              patch("shutil.which", side_effect=lambda n: str(linux_launcher) if n == "antigravity-ide" else None):
             found = system.find_binaries("auto")
 
-        self.assertIn(gemini_agy.resolve(), found)
-        self.assertIn(mac_main.resolve(), found)
-        self.assertIn(mac_ext.resolve(), found)
-        self.assertIn(linux_main.resolve(), found)
-        self.assertIn(linux_ext.resolve(), found)
+        for expected in (local_agy, gemini_agy, gui_app, mac_main, mac_ext, linux_ls, linux_main, linux_ext):
+            self.assertIn(expected.resolve(), found)
         self.assertNotIn((ide_app / "MacOS" / "Electron").resolve(), found)
 
-        for target in (gemini_agy, mac_main, mac_ext, linux_main, linux_ext):
+        for target in (local_agy, gemini_agy, gui_app, mac_main, mac_ext, linux_ls, linux_main, linux_ext):
             ok, _ = system.apply_patch(target)
             self.assertTrue(ok)
             self.assertEqual(system.get_binary_status(target), "ALREADY_PATCHED")

@@ -292,15 +292,19 @@ def _win_ide_js_targets(base_dir: Path) -> list[Path]:
 
 
 def _win_dir_targets(base_dir: Path) -> list[Path]:
-    """Return patchable targets inside a Windows installation directory."""
-    if ls := _first_existing_file([
+    """Return all patchable targets inside a Windows installation directory."""
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    for cand in (
         base_dir / "resources" / "bin" / "language_server.exe",
         base_dir / "resources" / "app" / "extensions" / "antigravity" / "bin" / "language_server_windows_x64.exe",
         base_dir / "language_server.exe",
-    ]):
-        return [ls]
-    if js_targets := _win_ide_js_targets(base_dir):
-        return js_targets
+    ):
+        _add_unique_file(targets, seen, cand)
+    for jt in _win_ide_js_targets(base_dir):
+        _add_unique_file(targets, seen, jt)
+    if targets:
+        return targets
     if fb := _first_existing_file([
         base_dir / "Antigravity.exe",
         base_dir / "Antigravity IDE.exe",
@@ -310,6 +314,20 @@ def _win_dir_targets(base_dir: Path) -> list[Path]:
     ]):
         return [fb]
     return []
+
+
+def _win_which_all(name: str) -> list[Path]:
+    """Return first match from shutil.which(name) plus any extra PATH matches."""
+    first = shutil.which(name)
+    if not first:
+        return []
+    hits: list[Path] = []
+    seen: set[Path] = set()
+    _add_unique_file(hits, seen, Path(first))
+    for pdir in os.environ.get("PATH", "").split(os.pathsep):
+        if pdir:
+            _add_unique_file(hits, seen, Path(pdir) / name)
+    return hits
 
 
 def _registry_install_dirs() -> list[Path]:
@@ -461,21 +479,22 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
         "antigravity",
         "agy",
     ):
-        if w := shutil.which(name):
-            wp = Path(w)
+        for wp in _win_which_all(name):
             try:
                 rwp = wp.resolve()
-                ls = _first_existing_file([
+                matched = False
+                for ls in (
                     rwp.parent / "resources" / "bin" / "language_server.exe",
                     rwp.parent.parent / "resources" / "bin" / "language_server.exe",
                     rwp.parent / "resources" / "app" / "extensions" / "antigravity" / "bin" / "language_server_windows_x64.exe",
-                ])
-                if ls:
-                    _add_unique_file(found, seen, ls)
-                elif js_targets := (_win_ide_js_targets(rwp.parent) or (_win_ide_js_targets(rwp.parent.parent) if rwp.parent.name.lower() == "bin" else [])):
-                    for jt in js_targets:
-                        _add_unique_file(found, seen, jt)
-                else:
+                ):
+                    if ls.resolve().is_file():
+                        _add_unique_file(found, seen, ls)
+                        matched = True
+                for jt in _win_ide_js_targets(rwp.parent) + (_win_ide_js_targets(rwp.parent.parent) if rwp.parent.name.lower() == "bin" else []):
+                    _add_unique_file(found, seen, jt)
+                    matched = True
+                if not matched:
                     _add_unique_file(found, seen, rwp)
             except Exception:
                 pass

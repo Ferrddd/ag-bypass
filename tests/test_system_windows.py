@@ -747,6 +747,14 @@ class TestWindowsBinaryFinderAndPatcher(unittest.TestCase):
         gemini_agy.parent.mkdir(parents=True, exist_ok=True)
         gemini_agy.write_bytes(b"MZ_ineligible_AGY")
 
+        local_agy = user_prof / ".local" / "bin" / "agy.exe"
+        local_agy.parent.mkdir(parents=True, exist_ok=True)
+        local_agy.write_bytes(b"MZ_ineligible_LOCAL")
+
+        gui_ls = self.temp_path / "Programs" / "antigravity" / "resources" / "bin" / "language_server.exe"
+        gui_ls.parent.mkdir(parents=True, exist_ok=True)
+        gui_ls.write_bytes(b"MZ_ineligible_LS")
+
         ide_dir = self.temp_path / "Programs" / "Antigravity IDE"
         ide_dir.mkdir(parents=True, exist_ok=True)
         (ide_dir / "Antigravity IDE.exe").write_bytes(b"ineligible_decoy_request_probability")
@@ -762,7 +770,7 @@ class TestWindowsBinaryFinderAndPatcher(unittest.TestCase):
              patch("shutil.which", return_value=None):
             found = system_windows.find_binaries("auto")
 
-        self.assertEqual(found, [gemini_agy.resolve(), win_main.resolve(), win_ext.resolve()])
+        self.assertEqual(found, [gemini_agy.resolve(), local_agy.resolve(), gui_ls.resolve(), win_main.resolve(), win_ext.resolve()])
         for target in found:
             ok, _ = system_windows.apply_patch(target)
             self.assertTrue(ok)
