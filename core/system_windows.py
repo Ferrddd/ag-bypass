@@ -44,6 +44,15 @@ def _run_hidden(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     """Run a subprocess without flashing a console window on Windows."""
     if flags := getattr(subprocess, "CREATE_NO_WINDOW", 0):
         kwargs.setdefault("creationflags", flags)
+    if kwargs.get("text") or kwargs.get("universal_newlines"):
+        kwargs.setdefault("errors", "replace")
+        if "encoding" not in kwargs:
+            try:
+                import codecs
+                codecs.lookup("oem")
+                kwargs.setdefault("encoding", "oem")
+            except Exception:
+                pass
     return subprocess.run(cmd, **kwargs)
 
 
@@ -84,7 +93,7 @@ def get_active_entries(hosts_path: Path = DEFAULT_HOSTS_PATH) -> list[tuple[str,
     if not hosts_path.is_file():
         return []
     try:
-        m = re.search(rf"{TAG_BEGIN}\n?(.*?){TAG_END}", hosts_path.read_text(encoding="utf-8"), re.DOTALL)
+        m = re.search(rf"{TAG_BEGIN}\n?(.*?){TAG_END}", hosts_path.read_text(encoding="utf-8", errors="replace"), re.DOTALL)
         entries = []
         for line in (m.group(1).splitlines() if m else []):
             parts = line.strip().split()
@@ -137,7 +146,7 @@ def set_entries(entries: list[tuple[str, str]], hosts_path: Path = DEFAULT_HOSTS
     if not entries:
         return clear_entries(hosts_path)
     try:
-        clean = _strip_hosts_block(hosts_path.read_text(encoding="utf-8"))
+        clean = _strip_hosts_block(hosts_path.read_text(encoding="utf-8", errors="replace"))
         seen = set()
         clean_entries = []
         for ip, d in entries:
@@ -161,7 +170,7 @@ def clear_entries(hosts_path: Path = DEFAULT_HOSTS_PATH) -> tuple[bool, str]:
     if not hosts_path.is_file():
         return False, f"Файл не найден: {hosts_path}"
     try:
-        raw = hosts_path.read_text(encoding="utf-8")
+        raw = hosts_path.read_text(encoding="utf-8", errors="replace")
         if TAG_BEGIN not in raw and TAG_END not in raw:
             return True, "Блок обхода отсутствует в hosts"
         clean = _strip_hosts_block(raw)

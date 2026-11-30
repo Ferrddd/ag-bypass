@@ -813,6 +813,7 @@ class TestWindowsTaskScheduler(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=5,
+            errors="replace",
         )
 
     @patch("subprocess.run")
@@ -1101,6 +1102,70 @@ class TestSystemDispatcher(unittest.TestCase):
         for contract in expected_contracts:
             self.assertIn(contract, system.__all__, f"Missing contract symbol in __all__: {contract}")
             self.assertTrue(hasattr(system, contract), f"Missing attribute in system module: {contract}")
+
+
+# =====================================================================
+# Windows Subprocess Encoding & Non-UTF-8 Resiliency Tests
+# =====================================================================
+
+class TestWindowsSubprocessEncoding(unittest.TestCase):
+    """Verify _run_hidden prevents UnicodeDecodeError when tools emit OEM/non-UTF8 bytes."""
+
+    @patch("subprocess.run")
+    def test_run_hidden_injects_errors_replace_when_text(self, mock_run):
+        mock_run.return_value = unittest.mock.MagicMock(returncode=0)
+        system_windows._run_hidden(["schtasks", "/query"], text=True)
+        self.assertTrue(mock_run.called)
+        _, kwargs = mock_run.call_args
+        self.assertEqual(kwargs.get("errors"), "replace")
+
+    @patch("subprocess.run")
+    def test_run_hidden_injects_errors_replace_when_universal_newlines(self, mock_run):
+        mock_run.return_value = unittest.mock.MagicMock(returncode=0)
+        system_windows._run_hidden(["schtasks", "/query"], universal_newlines=True)
+        self.assertTrue(mock_run.called)
+        _, kwargs = mock_run.call_args
+        self.assertEqual(kwargs.get("errors"), "replace")
+
+    @patch("subprocess.run")
+    def test_run_hidden_preserves_custom_errors_and_encoding(self, mock_run):
+        mock_run.return_value = unittest.mock.MagicMock(returncode=0)
+        system_windows._run_hidden(["schtasks", "/query"], text=True, errors="ignore", encoding="latin-1")
+        self.assertTrue(mock_run.called)
+        _, kwargs = mock_run.call_args
+        self.assertEqual(kwargs.get("errors"), "ignore")
+        self.assertEqual(kwargs.get("encoding"), "latin-1")
+
+    @patch("subprocess.run")
+    def test_run_hidden_sets_oem_encoding_when_available(self, mock_run):
+        mock_run.return_value = unittest.mock.MagicMock(returncode=0)
+        with patch("codecs.lookup", return_value=True):
+            system_windows._run_hidden(["schtasks", "/query"], text=True)
+        _, kwargs = mock_run.call_args
+        self.assertEqual(kwargs.get("encoding"), "oem")
+        self.assertEqual(kwargs.get("errors"), "replace")
+
+    def test_run_hidden_handles_invalid_utf8_output_without_exception(self):
+        # Emulate Windows console tool emitting 0x93 (CP866 'У', invalid UTF-8 leading byte)
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'\\x93\\xcf\\xc5\\xd5\\n'); sys.stderr.buffer.write(b'\\x93\\n')",
+        ]
+        res = system_windows._run_hidden(cmd, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0)
+        self.assertIsInstance(res.stdout, str)
+        self.assertIsInstance(res.stderr, str)
+
+    def test_windows_hosts_read_with_invalid_utf8(self):
+        with tempfile.TemporaryDirectory() as td:
+            hosts_file = Path(td) / "hosts"
+            # Write bytes with CP866 byte 0x93 in comments
+            content = b"# BEGIN AG_BYPASS\n127.0.0.1 bypass.internal # \x93\n# END AG_BYPASS\n"
+            hosts_file.write_bytes(content)
+            entries = system_windows.get_active_entries(hosts_file)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0], ("127.0.0.1", "bypass.internal"))
 
 
 # =====================================================================
