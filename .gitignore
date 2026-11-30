@@ -6,5 +6,6 @@ __pycache__/
 .DS_Store
 .agents
 dist/
+samples/
 *.zip
 *.tar.gz
