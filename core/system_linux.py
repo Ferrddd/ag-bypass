@@ -311,44 +311,6 @@ def _cur_sys_apps() -> Path:
     return _SYS_APPS
 
 
-def _app_bundle_candidates(app_dir: Path) -> list[Path]:
-    """Return candidate executable paths inside a macOS .app bundle."""
-    contents = app_dir / "Contents"
-    macos_dir = contents / "MacOS"
-    cands: list[Path] = [
-        contents / "Resources" / "bin" / "language_server",
-    ]
-
-    mach = platform.machine().lower()
-    ls_names = (
-        ("language_server_macos_arm", "language_server_macos_x64")
-        if ("arm" in mach or "aarch64" in mach)
-        else ("language_server_macos_x64", "language_server_macos_arm")
-    )
-    ls_dir = contents / "Resources" / "app" / "extensions" / "antigravity" / "bin"
-    for name in ls_names:
-        cands.append(ls_dir / name)
-
-    bin_dir = contents / "Resources" / "app" / "bin"
-    for name in ("antigravity", "agy"):
-        cands.append(bin_dir / name)
-
-    plist_path = contents / "Info.plist"
-    if plist_path.is_file():
-        try:
-            with plist_path.open("rb") as f:
-                info = plistlib.load(f)
-            if isinstance(info, dict):
-                exe = info.get("CFBundleExecutable")
-                if isinstance(exe, str) and exe.strip():
-                    cands.append(macos_dir / exe.strip())
-        except Exception:
-            pass
-    for name in ("Electron", "Antigravity", "antigravity", "agy"):
-        cands.append(macos_dir / name)
-    return cands
-
-
 def _first_existing_file(candidates: list[Path]) -> Path | None:
     for c in candidates:
         try:
@@ -369,16 +331,101 @@ def _add_unique_file(found: list[Path], seen: set[Path], path: Path) -> None:
         pass
 
 
-def _resolve_linux_app_or_bin(path: Path) -> Path | None:
-    """If path resolves to an Electron desktop wrapper beside resources/bin/language_server, prefer language_server."""
+def _ide_js_targets(base_dir: Path) -> list[Path]:
+    """Return Antigravity IDE Electron JS bundles containing eligibility checks."""
+    rels = (
+        Path("out") / "main.js",
+        Path("extensions") / "agy" / "dist" / "extension.js",
+    )
+    targets: list[Path] = []
+    for app_dir in (base_dir / "resources" / "app", base_dir / "Resources" / "app"):
+        if not app_dir.is_dir():
+            continue
+        for rel in rels:
+            cand = (app_dir / rel).resolve()
+            if cand.is_file():
+                targets.append(cand)
+        if targets:
+            return targets
+    return []
+
+
+def _app_bundle_targets(app_dir: Path) -> list[Path]:
+    """Return patchable targets inside a macOS .app bundle."""
+    contents = app_dir / "Contents"
+    macos_dir = contents / "MacOS"
+
+    mach = platform.machine().lower()
+    ls_names = (
+        ("language_server_macos_arm", "language_server_macos_x64")
+        if ("arm" in mach or "aarch64" in mach)
+        else ("language_server_macos_x64", "language_server_macos_arm")
+    )
+    ls_dir = contents / "Resources" / "app" / "extensions" / "antigravity" / "bin"
+    bin_dir = contents / "Resources" / "app" / "bin"
+    priority_1 = (
+        [contents / "Resources" / "bin" / "language_server"]
+        + [ls_dir / name for name in ls_names]
+        + [bin_dir / name for name in ("antigravity", "agy")]
+    )
+    if ls := _first_existing_file(priority_1):
+        return [ls]
+
+    if js_targets := _ide_js_targets(contents):
+        return js_targets
+
+    fallback: list[Path] = []
+    plist_path = contents / "Info.plist"
+    if plist_path.is_file():
+        try:
+            with plist_path.open("rb") as f:
+                info = plistlib.load(f)
+            if isinstance(info, dict):
+                exe = info.get("CFBundleExecutable")
+                if isinstance(exe, str) and exe.strip():
+                    fallback.append(macos_dir / exe.strip())
+        except Exception:
+            pass
+    for name in ("Electron", "Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide", "agy"):
+        fallback.append(macos_dir / name)
+    if fb := _first_existing_file(fallback):
+        return [fb]
+    return []
+
+
+def _linux_dir_targets(base_dir: Path) -> list[Path]:
+    """Return patchable targets inside a Linux Antigravity installation directory."""
+    if ls := _first_existing_file([
+        base_dir / "resources" / "bin" / "language_server",
+        base_dir / "language_server",
+    ]):
+        return [ls]
+    if js_targets := _ide_js_targets(base_dir):
+        return js_targets
+    if fb := _first_existing_file([
+        base_dir / name for name in ("agy", "Antigravity", "antigravity", "Antigravity IDE", "antigravity-ide", "Electron")
+    ]):
+        return [fb]
+    return []
+
+
+def _resolve_linux_targets(path: Path) -> list[Path]:
+    """Resolve a CLI/desktop binary or wrapper symlink to language_server or Antigravity IDE JS targets."""
     try:
         rp = path.resolve()
         if not rp.is_file():
-            return None
-        ls = (rp.parent / "resources" / "bin" / "language_server").resolve()
-        return ls if ls.is_file() else rp
+            return []
+        roots = [rp.parent]
+        if rp.parent.name == "bin":
+            roots.append(rp.parent.parent)
+        for root in roots:
+            if ls := _first_existing_file([root / "resources" / "bin" / "language_server"]):
+                return [ls]
+            if js_targets := _ide_js_targets(root):
+                return js_targets
+        return [rp]
     except Exception:
-        return None
+        return []
 
 
 def find_binaries(configured: str | None = "auto") -> list[Path]:
@@ -396,23 +443,18 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
             return [p]
         if p.is_dir():
             if p.suffix == ".app" or (p / "Contents").is_dir():
-                if found := _first_existing_file(_app_bundle_candidates(p)):
-                    return [found]
-            if (ls := (p / "resources" / "bin" / "language_server").resolve()).is_file():
-                return [ls]
-            for name in ("language_server", "agy", "Antigravity", "antigravity", "Electron"):
-                cand = (p / name).resolve()
-                if cand.is_file():
-                    return [cand]
+                return _app_bundle_targets(p)
+            return _linux_dir_targets(p)
         return []
 
     found: list[Path] = []
     seen: set[Path] = set()
 
-    # 1. CLI binaries (agy)
+    # 1. CLI binaries (agy) — including ~/.gemini/bin/agy managed by Antigravity IDE
     cli_cands = []
     for base_home in dict.fromkeys([home, Path.home()]):
         cli_cands.extend([
+            base_home / ".gemini/bin/agy",
             base_home / ".local/bin/agy",
             base_home / ".local/share/agy/bin/agy",
             base_home / ".antigravity/bin/agy",
@@ -440,24 +482,35 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
                     resolved_app = app_dir
                 if resolved_app not in seen_apps:
                     seen_apps.add(resolved_app)
-                    if bp := _first_existing_file(_app_bundle_candidates(resolved_app)):
+                    for bp in _app_bundle_targets(resolved_app):
                         _add_unique_file(found, seen, bp)
 
     # 3. Linux GUI desktop app directories & PATH fallbacks
-    for desktop_dir in (Path("/usr/share/antigravity"), Path("/opt/antigravity")):
+    desktop_dirs = [
+        Path("/usr/share/antigravity"),
+        Path("/opt/antigravity"),
+        Path("/usr/share/antigravity-ide"),
+        Path("/opt/antigravity-ide"),
+        Path("/opt/Antigravity IDE"),
+        home / ".local/share/antigravity-ide",
+        home / "Antigravity IDE",
+    ]
+    for desktop_dir in desktop_dirs:
         if desktop_dir.is_dir():
-            if bp := _first_existing_file([
-                desktop_dir / "resources" / "bin" / "language_server",
-                desktop_dir / "antigravity",
-            ]):
+            for bp in _linux_dir_targets(desktop_dir):
                 _add_unique_file(found, seen, bp)
 
-    gui_cands = [Path("/usr/local/bin/antigravity"), Path("/usr/bin/antigravity")]
-    for name in ("antigravity", "Antigravity"):
+    gui_cands = [
+        Path("/usr/local/bin/antigravity"),
+        Path("/usr/bin/antigravity"),
+        Path("/usr/local/bin/antigravity-ide"),
+        Path("/usr/bin/antigravity-ide"),
+    ]
+    for name in ("antigravity", "Antigravity", "antigravity-ide", "Antigravity IDE"):
         if w := shutil.which(name):
             gui_cands.append(Path(w))
     for c in gui_cands:
-        if resolved := _resolve_linux_app_or_bin(c):
+        for resolved in _resolve_linux_targets(c):
             _add_unique_file(found, seen, resolved)
 
     return found

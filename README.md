@@ -11,7 +11,8 @@
 - **Без локальных демонов:** Не держит в памяти постоянно работающие proxy-серверы. Система обращается к узлам обхода напрямую через быстрое SNI-проксирование.
 - **Точечная маршрутизация (Split-DNS & Multi-Node):** Через `hosts` перенаправляются исключительно рабочие и авторизационные домены Antigravity с поддержкой записи топ-2 рабочих IP для мгновенного сокет-фейловера на уровне ОС (Happy Eyeballs RFC 8305).
 - **SmartDNS + DoT / DoH:** Параллельно резолвит IP через обычный UDP DNS, **DoT** (DNS over TLS, порт 853) и **DoH** (DNS over HTTPS: JSON + RFC 8484). Для каждого домена в `smart_dns.servers` автоматически пробуются и DoT (`tls://<домен>`), и DoH (`https://<домен>/dns-query`), а также поддерживаются явные URL с нестандартными путями (`https://.../resolve`, `doh_servers`, `dot_servers`) и резервный fallback. Затем проверяет каждый IP через TLS 443 хэндшейк с фильтрацией ошибок прокси (502/503/403) и выбирает узлы с минимальным пингом.
-- **Авто-патчинг клиента:** Находит все установленные клиенты (и CLI `agy`, и GUI `language_server` / `language_server.exe`: `Antigravity.app/Contents/Resources/bin/language_server` на macOS с переподписью `codesign`, `/opt/antigravity/resources/bin/language_server` на Linux, `resources\bin\language_server.exe` на Windows) и безопасно модифицирует проверку доступности региона (`ineligible` $\to$ `inexigible`, 10 байт в 10 байт) без создания лишних `.bak`-копий.
+- **Авто-патчинг клиента:** Находит все установленные клиенты — как CLI `agy` (`~/.local/bin/agy`, `~/.gemini/bin/agy`, `%USERPROFILE%\.gemini\bin\agy.exe`), так и старый GUI `language_server` (`Antigravity.app`, `/opt/antigravity`, `resources\bin\language_server.exe`) и новый **Antigravity IDE** (`resources/app/out/main.js` и `extensions/agy/dist/extension.js` на Windows, Linux и macOS) — и безопасно модифицирует проверку доступности региона (`ineligible` $\to$ `inexigible`, 10 байт в 10 байт) без создания `.bak`-копий.
+- **Автопроверка обновлений:** При интерактивном запуске автоматически проверяет наличие новой версии на GitHub Releases и предлагает обновиться или продолжить на текущей версии без затирания `config.json` (отключить можно флагом `--no-update-check` или `AG_NO_UPDATE_CHECK=1`).
 - **Фоновый мониторинг (Systemd Timer / Task Scheduler):** Проверяет доступность узла каждые 2 минуты (на Windows запускается бесшумно через `pythonw.exe` без всплывающих окон терминала и с правами `/rl HIGHEST`), а `ag off` / `ag on` отключают и включают мониторинг без повторной установки.
 
 ---
@@ -136,6 +137,7 @@ sudo ag off
 | `ag nodes` | `ag nodes` | Протестировать все доступные узлы и вывести таблицу задержек |
 | `sudo ag check` | `ag check` (Admin) | Проверить доступность узла с повторами и автоматически переключить при падении (`-q` для фонового таймера) |
 | `sudo ag unpatch` | `ag unpatch` (Admin) | Откатить патч (`inexigible` $\to$ `ineligible`) у найденных клиентов |
+| `ag -V` | `ag -V` | Показать текущую версию `ag-bypass` (флаг `--no-update-check` отключает автопроверку) |
 
 ---
 

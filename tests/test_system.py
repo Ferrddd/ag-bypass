@@ -305,6 +305,55 @@ class TestPatcher(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("App Management", msg)
 
+    def test_find_and_patch_antigravity_ide_macos_and_linux_and_gemini_cli(self):
+        from unittest.mock import patch
+
+        home = self.temp_path / "home"
+        gemini_agy = home / ".gemini" / "bin" / "agy"
+        gemini_agy.parent.mkdir(parents=True, exist_ok=True)
+        gemini_agy.write_bytes(b"AGY_ineligible_CLI")
+
+        apps_dir = self.temp_path / "Applications"
+        ide_app = apps_dir / "Antigravity IDE.app" / "Contents"
+        (ide_app / "MacOS").mkdir(parents=True, exist_ok=True)
+        (ide_app / "MacOS" / "Electron").write_bytes(b"ineligible_decoy_request_probability")
+        mac_main = ide_app / "Resources" / "app" / "out" / "main.js"
+        mac_ext = ide_app / "Resources" / "app" / "extensions" / "agy" / "dist" / "extension.js"
+        mac_main.parent.mkdir(parents=True, exist_ok=True)
+        mac_ext.parent.mkdir(parents=True, exist_ok=True)
+        mac_main.write_bytes(b"n?.ineligibleTiers?.forEach")
+        mac_ext.write_bytes(b'return"ineligible"===V?.case')
+
+        linux_ide = self.temp_path / "usr" / "share" / "antigravity-ide"
+        (linux_ide / "bin").mkdir(parents=True, exist_ok=True)
+        linux_launcher = linux_ide / "bin" / "antigravity-ide"
+        linux_launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        linux_main = linux_ide / "resources" / "app" / "out" / "main.js"
+        linux_ext = linux_ide / "resources" / "app" / "extensions" / "agy" / "dist" / "extension.js"
+        linux_main.parent.mkdir(parents=True, exist_ok=True)
+        linux_ext.parent.mkdir(parents=True, exist_ok=True)
+        linux_main.write_bytes(b"n?.ineligibleTiers?.forEach")
+        linux_ext.write_bytes(b'return"ineligible"===V?.case')
+
+        with patch("core.system.user_home", return_value=home), \
+             patch("pathlib.Path.home", return_value=home), \
+             patch("core.system_linux._SYS_APPS", apps_dir), \
+             patch("shutil.which", side_effect=lambda n: str(linux_launcher) if n == "antigravity-ide" else None):
+            found = system.find_binaries("auto")
+
+        self.assertIn(gemini_agy.resolve(), found)
+        self.assertIn(mac_main.resolve(), found)
+        self.assertIn(mac_ext.resolve(), found)
+        self.assertIn(linux_main.resolve(), found)
+        self.assertIn(linux_ext.resolve(), found)
+        self.assertNotIn((ide_app / "MacOS" / "Electron").resolve(), found)
+
+        for target in (gemini_agy, mac_main, mac_ext, linux_main, linux_ext):
+            ok, _ = system.apply_patch(target)
+            self.assertTrue(ok)
+            self.assertEqual(system.get_binary_status(target), "ALREADY_PATCHED")
+            self.assertIn(b"inexigible", target.read_bytes())
+
     def test_stream_replace_boundary_across_chunks(self):
         from core import system_linux
 

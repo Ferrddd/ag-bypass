@@ -275,16 +275,41 @@ def get_endpoint_status() -> tuple[bool, str]:
 # Binary Finder & Patcher (Antigravity.exe / agy.exe ineligible -> inexigible)
 # =====================================================================
 
-def _win_dir_candidates(base_dir: Path) -> list[Path]:
-    """Return candidate Antigravity executables inside an installation directory."""
-    return [
+def _win_ide_js_targets(base_dir: Path) -> list[Path]:
+    """Return Antigravity IDE Electron JS bundles containing eligibility checks."""
+    app_dir = base_dir / "resources" / "app"
+    if not app_dir.is_dir():
+        return []
+    targets: list[Path] = []
+    for rel in (
+        Path("out") / "main.js",
+        Path("extensions") / "agy" / "dist" / "extension.js",
+    ):
+        cand = (app_dir / rel).resolve()
+        if cand.is_file():
+            targets.append(cand)
+    return targets
+
+
+def _win_dir_targets(base_dir: Path) -> list[Path]:
+    """Return patchable targets inside a Windows installation directory."""
+    if ls := _first_existing_file([
         base_dir / "resources" / "bin" / "language_server.exe",
         base_dir / "resources" / "app" / "extensions" / "antigravity" / "bin" / "language_server_windows_x64.exe",
         base_dir / "language_server.exe",
+    ]):
+        return [ls]
+    if js_targets := _win_ide_js_targets(base_dir):
+        return js_targets
+    if fb := _first_existing_file([
         base_dir / "Antigravity.exe",
+        base_dir / "Antigravity IDE.exe",
         base_dir / "antigravity.exe",
+        base_dir / "antigravity-ide.exe",
         base_dir / "agy.exe",
-    ]
+    ]):
+        return [fb]
+    return []
 
 
 def _registry_install_dirs() -> list[Path]:
@@ -361,8 +386,11 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
         if p.is_file():
             return [p]
         if p.is_dir():
-            if found := _first_existing_file(_win_dir_candidates(p) + [p / "Antigravity", p / "antigravity", p / "agy"]):
+            if targets := _win_dir_targets(p):
+                return targets
+            if found := _first_existing_file([p / "Antigravity", p / "antigravity", p / "antigravity-ide", p / "agy"]):
                 return [found]
+            return []
         return []
 
     local_appdata = os.environ.get("LOCALAPPDATA")
@@ -378,9 +406,11 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
             bp / "Programs" / "antigravity",
             bp / "Programs" / "Antigravity",
             bp / "Programs" / "Antigravity IDE",
+            bp / "Programs" / "antigravity-ide",
             bp / "antigravity",
             bp / "Antigravity",
             bp / "Antigravity IDE",
+            bp / "antigravity-ide",
         ])
     for pf in [p for p in (prog_files, prog_files_x86) if p]:
         pfp = Path(pf)
@@ -388,8 +418,10 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
             pfp / "Antigravity",
             pfp / "antigravity",
             pfp / "Antigravity IDE",
+            pfp / "antigravity-ide",
             pfp / "Programs" / "antigravity",
             pfp / "Programs" / "Antigravity",
+            pfp / "Programs" / "Antigravity IDE",
         ])
     candidate_dirs.extend(_registry_install_dirs())
 
@@ -399,7 +431,11 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
 
     if userprofile:
         up = Path(userprofile)
-        for cli_cand in (up / ".antigravity" / "bin" / "agy.exe", up / ".local" / "bin" / "agy.exe"):
+        for cli_cand in (
+            up / ".gemini" / "bin" / "agy.exe",
+            up / ".antigravity" / "bin" / "agy.exe",
+            up / ".local" / "bin" / "agy.exe",
+        ):
             _add_unique_file(found, seen, cli_cand)
 
     for d in candidate_dirs:
@@ -409,10 +445,22 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
             rd = d
         if rd not in seen_dirs:
             seen_dirs.add(rd)
-            if bp := _first_existing_file(_win_dir_candidates(rd)):
+            for bp in _win_dir_targets(rd):
                 _add_unique_file(found, seen, bp)
 
-    for name in ("language_server.exe", "Antigravity.exe", "antigravity.exe", "agy.exe", "Antigravity", "antigravity", "agy"):
+    for name in (
+        "language_server.exe",
+        "Antigravity.exe",
+        "Antigravity IDE.exe",
+        "antigravity.exe",
+        "antigravity-ide.exe",
+        "antigravity-ide.cmd",
+        "antigravity-ide",
+        "agy.exe",
+        "Antigravity",
+        "antigravity",
+        "agy",
+    ):
         if w := shutil.which(name):
             wp = Path(w)
             try:
@@ -422,7 +470,13 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
                     rwp.parent.parent / "resources" / "bin" / "language_server.exe",
                     rwp.parent / "resources" / "app" / "extensions" / "antigravity" / "bin" / "language_server_windows_x64.exe",
                 ])
-                _add_unique_file(found, seen, ls if ls else rwp)
+                if ls:
+                    _add_unique_file(found, seen, ls)
+                elif js_targets := (_win_ide_js_targets(rwp.parent) or (_win_ide_js_targets(rwp.parent.parent) if rwp.parent.name.lower() == "bin" else [])):
+                    for jt in js_targets:
+                        _add_unique_file(found, seen, jt)
+                else:
+                    _add_unique_file(found, seen, rwp)
             except Exception:
                 pass
 
@@ -434,16 +488,22 @@ def find_binaries(configured: str | None = "auto") -> list[Path]:
             if users_root.is_dir():
                 for u in sorted(users_root.iterdir()):
                     if u.is_dir() and u.name.lower() not in ("default", "public", "all users", "default user"):
-                        for cli_cand in (u / ".antigravity" / "bin" / "agy.exe", u / ".local" / "bin" / "agy.exe"):
+                        for cli_cand in (
+                            u / ".gemini" / "bin" / "agy.exe",
+                            u / ".antigravity" / "bin" / "agy.exe",
+                            u / ".local" / "bin" / "agy.exe",
+                        ):
                             _add_unique_file(found, seen, cli_cand)
                         for base in (
                             u / "AppData" / "Local" / "Programs" / "antigravity",
                             u / "AppData" / "Local" / "Programs" / "Antigravity",
                             u / "AppData" / "Local" / "Programs" / "Antigravity IDE",
+                            u / "AppData" / "Local" / "Programs" / "antigravity-ide",
                             u / "AppData" / "Local" / "antigravity",
                             u / "AppData" / "Local" / "Antigravity",
+                            u / "AppData" / "Local" / "Antigravity IDE",
                         ):
-                            if bp := _first_existing_file(_win_dir_candidates(base)):
+                            for bp in _win_dir_targets(base):
                                 _add_unique_file(found, seen, bp)
         except Exception:
             pass

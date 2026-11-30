@@ -741,6 +741,33 @@ class TestWindowsBinaryFinderAndPatcher(unittest.TestCase):
             found = system_windows.find_binaries("auto")
             self.assertEqual(found, [ls_exe.resolve(), cli_exe.resolve()])
 
+    def test_find_and_patch_windows_antigravity_ide_and_gemini_agy(self):
+        user_prof = self.temp_path / "User"
+        gemini_agy = user_prof / ".gemini" / "bin" / "agy.exe"
+        gemini_agy.parent.mkdir(parents=True, exist_ok=True)
+        gemini_agy.write_bytes(b"MZ_ineligible_AGY")
+
+        ide_dir = self.temp_path / "Programs" / "Antigravity IDE"
+        ide_dir.mkdir(parents=True, exist_ok=True)
+        (ide_dir / "Antigravity IDE.exe").write_bytes(b"ineligible_decoy_request_probability")
+        win_main = ide_dir / "resources" / "app" / "out" / "main.js"
+        win_ext = ide_dir / "resources" / "app" / "extensions" / "agy" / "dist" / "extension.js"
+        win_main.parent.mkdir(parents=True, exist_ok=True)
+        win_ext.parent.mkdir(parents=True, exist_ok=True)
+        win_main.write_bytes(b"n?.ineligibleTiers?.forEach")
+        win_ext.write_bytes(b'return"ineligible"===V?.case')
+
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp_path), "USERPROFILE": str(user_prof)}), \
+             patch("core.system_windows._registry_install_dirs", return_value=[]), \
+             patch("shutil.which", return_value=None):
+            found = system_windows.find_binaries("auto")
+
+        self.assertEqual(found, [gemini_agy.resolve(), win_main.resolve(), win_ext.resolve()])
+        for target in found:
+            ok, _ = system_windows.apply_patch(target)
+            self.assertTrue(ok)
+            self.assertEqual(system_windows.get_binary_status(target), "ALREADY_PATCHED")
+
     def test_apply_patch_missing_file(self):
         ok, msg = system_windows.apply_patch(self.temp_path / "nonexistent.exe")
         self.assertFalse(ok)

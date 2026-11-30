@@ -35,6 +35,7 @@ COMMON_CORE_FILES = [
     "core/system.py",
     "core/system_linux.py",
     "core/system_windows.py",
+    "core/updater.py",
 ]
 
 WINDOWS_FILES = [
