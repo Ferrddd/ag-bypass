@@ -107,7 +107,8 @@ sudo ag off
   "nodes": [],
   "domains": [
     "daily-cloudcode-pa.googleapis.com",
-    "cloudcode-pa.googleapis.com"
+    "cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com"
   ],
   "binary_path": "auto",
   "healthcheck": {
