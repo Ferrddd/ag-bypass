@@ -9,3 +9,5 @@ dist/
 samples/
 *.zip
 *.tar.gz
+sni_cache.json
+config.local.json

@@ -42,13 +42,21 @@ def _print_dns_results(res_info, indent="      "):
     for r in res_info.dns_results:
         srv = r["server"]
         tag = "DoH" if r.get("doh") else ("DoT" if r.get("dot") else "DNS")
+        filtered = r.get("filtered_google_ips") or []
+        filtered_note = f" (отброшены Google IP: {', '.join(filtered)})" if filtered else ""
         if r["ips"]:
             ip_desc = f" ({r['dns_ip']})" if r.get("dns_ip") and r["dns_ip"] != srv else ""
-            print(f"{indent}{C_GREEN}[✓]{C_RESET} {tag} {srv}{ip_desc}: получено {len(r['ips'])} IP ({', '.join(r['ips'])})")
+            print(f"{indent}{C_GREEN}[✓]{C_RESET} {tag} {srv}{ip_desc}: получено {len(r['ips'])} IP ({', '.join(r['ips'])}){filtered_note}")
         else:
             print(f"{indent}{C_YELLOW}[-]{C_RESET} {tag} {srv}: {r['error']}")
     if res_info.config_nodes:
         print(f"{indent}{C_CYAN}[i]{C_RESET} Статические узлы: {', '.join(res_info.config_nodes)}")
+    cached_ips = getattr(res_info, "cached_ips", None) or []
+    if cached_ips:
+        print(f"{indent}{C_CYAN}[i]{C_RESET} Кэш SNI: {', '.join(cached_ips)}")
+    all_filtered = getattr(res_info, "filtered_google_ips", None) or []
+    if all_filtered:
+        print(f"{indent}{C_YELLOW}[!]{C_RESET} Отброшены адреса Google: {', '.join(all_filtered)}")
 
 
 def cmd_on(args, cfg: Config):
@@ -91,6 +99,12 @@ def cmd_on(args, cfg: Config):
     cands, res_info = network.get_candidate_ips(cfg, dom)
     _print_dns_results(res_info, indent="      ")
 
+    active_non_google = [
+        ip for ip in dict.fromkeys(ip for ip, _ in system.get_active_entries())
+        if not network.is_google_ip(ip)
+    ]
+    cands = list(dict.fromkeys(cands + active_non_google))
+
     if not cands:
         print(f"      {C_RED}[ERR] Не удалось получить адреса узлов: {res_info.summary}{C_RESET}")
         print(f"      {C_YELLOW}Укажите рабочие DNS-серверы в 'smart_dns.servers' или добавьте IP в 'nodes' в config.json{C_RESET}")
@@ -98,8 +112,9 @@ def cmd_on(args, cfg: Config):
     print(f"      {C_GREEN}[✓]{C_RESET} Всего кандидатов для SNI-проверки: {C_BOLD}{len(cands)}{C_RESET}")
 
     # 4. Check & rank working SNI
-    print(f"{C_BOLD}[4/5] TLS SNI-проверка узлов ({dom}:443)...{C_RESET}")
-    all_results = network.check_all_ips(cands, dom, port=cfg.check_port, timeout=cfg.check_timeout)
+    dom_label = ", ".join(cfg.domains)
+    print(f"{C_BOLD}[4/5] Строгая TLS SNI/API-проверка узлов ({dom_label}:{cfg.check_port})...{C_RESET}")
+    all_results = network.check_all_ips(cands, cfg.domains, port=cfg.check_port, timeout=cfg.check_timeout)
     working = [r for r in all_results if r["ok"]]
 
     for r in all_results:
@@ -108,8 +123,15 @@ def cmd_on(args, cfg: Config):
         print(f"      {tag} {r['ip']:<16} {lat} ({r['detail']})")
 
     if not working:
-        print(f"      {C_RED}[ERR] Ни один из проверенных IP ({', '.join(cands)}) не ответил на TLS SNI-хэндшейк!{C_RESET}")
+        print(f"      {C_RED}[ERR] Ни один из проверенных IP ({', '.join(cands)}) не прошёл строгую проверку SNI/API!{C_RESET}")
         sys.exit(1)
+
+    network.record_sni_cache(
+        cfg.sni_cache_path,
+        {r["ip"]: ["verified"] for r in working},
+        domain=dom,
+        mark_ok=True,
+    )
 
     max_nodes = getattr(cfg, "max_hosts_ips", 2)
     chosen_nodes = working[:max_nodes]
@@ -159,12 +181,32 @@ def cmd_status(args, cfg: Config):
     has_ep, ep_desc = system.get_endpoint_status()
     entries = system.get_active_entries()
 
-    node_info = None
-    if entries:
-        ip, dom = entries[0]
-        alive, lat, detail = network.test_ip_with_retries(ip, dom, port=cfg.check_port, timeout=cfg.check_timeout, retries=1)
-        safe_detail = detail.replace("\r", " ").replace("\n", " ").strip()
-        node_info = {"ip": ip, "domain": dom, "alive": alive, "latency_ms": lat if alive else 0.0, "detail": safe_detail}
+    active_ips = list(dict.fromkeys(ip for ip, _ in entries))
+    active_doms = list(dict.fromkeys(d for _, d in entries))
+    target_domains = cfg.domains if cfg.domains else active_doms
+
+    nodes_info = []
+    for ip in active_ips:
+        if network.is_google_ip(ip):
+            nodes_info.append({
+                "ip": ip,
+                "alive": False,
+                "is_google": True,
+                "latency_ms": 0.0,
+                "detail": "Прямой IP Google (не SNI-прокси)",
+            })
+        else:
+            alive, lat, detail = network.test_ip_with_retries(
+                ip, target_domains, port=cfg.check_port, timeout=cfg.check_timeout, retries=1
+            )
+            safe_detail = detail.replace("\r", " ").replace("\n", " ").strip()
+            nodes_info.append({
+                "ip": ip,
+                "alive": alive,
+                "is_google": False,
+                "latency_ms": lat if alive else 0.0,
+                "detail": safe_detail,
+            })
 
     timer = system.is_timer_active()
 
@@ -184,8 +226,6 @@ def cmd_status(args, cfg: Config):
             bcol = C_GREEN if bst == "ALREADY_PATCHED" else C_YELLOW
             print(f"              {bcol}{bst}{C_RESET} ({bp})")
     print(f"2. Эндпоинт:  {C_GREEN if has_ep else C_YELLOW}{ep_desc}{C_RESET}")
-    active_ips = list(dict.fromkeys(ip for ip, _ in entries))
-    active_doms = list(dict.fromkeys(d for _, d in entries))
     if len(active_ips) > 1:
         hdesc = f"{C_GREEN}АКТИВЕН ({len(active_ips)} узла: {', '.join(active_ips)} -> {len(active_doms)} доменов){C_RESET}"
     elif entries:
@@ -193,9 +233,14 @@ def cmd_status(args, cfg: Config):
     else:
         hdesc = f"{C_YELLOW}ОТКЛЮЧЕН{C_RESET}"
     print(f"3. Маршруты:  {hdesc}")
-    if node_info:
-        ncol = C_GREEN if node_info["alive"] else C_RED
-        print(f"4. Узел {node_info['ip']}: {ncol}{'ДОСТУПЕН (SNI OK)' if node_info['alive'] else 'НЕ ОТВЕЧАЕТ'} ({node_info['latency_ms']:.1f} мс, {node_info['detail']}){C_RESET}")
+    if nodes_info:
+        for ni in nodes_info:
+            if ni["is_google"]:
+                print(f"4. Узел {ni['ip']}: {C_RED}НЕДОПУСТИМО: ПРЯМОЙ IP GOOGLE ({ni['detail']}){C_RESET}")
+            elif ni["alive"]:
+                print(f"4. Узел {ni['ip']}: {C_GREEN}ДОСТУПЕН (SNI/API OK) ({ni['latency_ms']:.1f} мс, {ni['detail']}){C_RESET}")
+            else:
+                print(f"4. Узел {ni['ip']}: {C_RED}НЕ ОТВЕЧАЕТ ({ni['detail']}){C_RESET}")
     else:
         print(f"4. Узел:       {C_YELLOW}не выбран (обход отключен){C_RESET}")
     tcol = C_GREEN if timer else C_YELLOW
@@ -222,8 +267,17 @@ def cmd_nodes(args, cfg: Config):
         print(f"{C_YELLOW}Укажите DNS-серверы в 'smart_dns.servers' или добавьте IP в 'nodes' в config.json{C_RESET}")
         sys.exit(1)
 
-    print(f"\n{C_BOLD}TLS SNI-проверка {len(all_ips)} узлов ({dom}:443):{C_RESET}\n")
-    res = network.check_all_ips(all_ips, dom, port=cfg.check_port, timeout=cfg.check_timeout)
+    dom_label = ", ".join(cfg.domains)
+    print(f"\n{C_BOLD}TLS SNI-проверка {len(all_ips)} узлов ({dom_label}:{cfg.check_port}):{C_RESET}\n")
+    res = network.check_all_ips(all_ips, cfg.domains, port=cfg.check_port, timeout=cfg.check_timeout)
+    working_non_google = [r["ip"] for r in res if r["ok"] and not network.is_google_ip(r["ip"])]
+    if working_non_google:
+        network.record_sni_cache(
+            cfg.sni_cache_path,
+            {ip: ["verified"] for ip in working_non_google},
+            domain=dom,
+            mark_ok=True,
+        )
 
     print(f"{C_BOLD}{'IP':<18} {'SNI СТАТУС':<12} {'ОТКЛИК':<12} {'АКТИВЕН':<9} {'ДЕТАЛИ'}{C_RESET}\n" + "-" * 75)
     for r in res:

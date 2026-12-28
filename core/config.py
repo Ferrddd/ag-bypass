@@ -120,6 +120,13 @@ class Config:
         self.endpoint_url = str(cfg.get("endpoint_url") or default_ep).strip()
         self.binary_path = str(cfg.get("binary_path") or "auto").strip()
 
+        raw_cache = cfg.get("sni_cache_path")
+        if isinstance(raw_cache, str) and raw_cache.strip():
+            cp = Path(raw_cache.strip()).expanduser()
+            self.sni_cache_path = cp.resolve() if cp.is_absolute() else (self.path.parent / cp).resolve()
+        else:
+            self.sni_cache_path = (self.path.parent / "sni_cache.json").resolve()
+
         # Healthcheck
         self.max_hosts_ips = _parse_int(cfg.get("max_hosts_ips") or hc.get("max_hosts_ips"), 2)
         self.check_port = _parse_int(hc.get("probe_port"), 443, 1, 65535)

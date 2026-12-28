@@ -419,16 +419,10 @@ class TestNetwork(unittest.TestCase):
     @patch("core.network.query_all_doh_servers")
     @patch("core.network.query_all_dns_servers")
     def test_network_airgap_dns_failure(self, mock_query_all, mock_doh, mock_dot):
-        # Simulate airgapped environment where all DNS servers fail
+        # Simulate airgapped environment where all DNS servers fail and public DoH/DoT fallback is NOT used
         mock_query_all.return_value = [
             {"server": "1.1.1.1", "dns_ip": "1.1.1.1", "ips": [], "error": "DNS 1.1.1.1 не вернул A-записей"},
             {"server": "8.8.8.8", "dns_ip": "8.8.8.8", "ips": [], "error": "DNS 8.8.8.8 не вернул A-записей"},
-        ]
-        mock_doh.return_value = [
-            {"server": "https://1.1.1.1/dns-query", "ips": [], "error": "timeout", "doh": True}
-        ]
-        mock_dot.return_value = [
-            {"server": "tls://1.1.1.1", "ips": [], "error": "timeout", "dot": True}
         ]
         class DummyConfig:
             smart_dns_servers = ["1.1.1.1", "8.8.8.8"]
@@ -436,7 +430,9 @@ class TestNetwork(unittest.TestCase):
 
         cands, res = network.get_candidate_ips(DummyConfig(), "example.com")
         self.assertEqual(cands, ["192.168.1.100"])
-        self.assertIn("все DNS/DoT/DoH не ответили", str(res))
+        self.assertIn("все DNS/DoT/DoH не вернули SNI", str(res))
+        mock_doh.assert_not_called()
+        mock_dot.assert_not_called()
 
 
 class TestCorePackage(unittest.TestCase):
@@ -497,34 +493,93 @@ class TestCLI(unittest.TestCase):
     @patch("ssl.create_default_context")
     @patch("socket.create_connection")
     def test_test_ip_filters_proxy_errors(self, mock_conn, mock_ssl):
-        mock_raw = mock_conn.return_value.__enter__.return_value
-        mock_sock = mock_ssl.return_value.wrap_socket.return_value.__enter__.return_value
+        import ssl as _ssl
+        mock_ctx = mock_ssl.return_value
+        mock_sock = mock_ctx.wrap_socket.return_value.__enter__.return_value
 
         # 502 Bad Gateway -> rejected
         mock_sock.recv.return_value = b"HTTP/1.1 502 Bad Gateway\r\nServer: nginx\r\n\r\n"
         ok, lat, detail = network.test_ip("1.2.3.4", "example.com")
         self.assertFalse(ok)
-        self.assertIn("Ошибка прокси: HTTP/1.1 502 Bad Gateway", detail)
+        self.assertIn("Ошибка прокси/блокировки: HTTP/1.1 502 Bad Gateway", detail)
+        self.assertEqual(mock_ctx.verify_mode, _ssl.CERT_REQUIRED)
+        self.assertTrue(mock_ctx.check_hostname)
 
         # 503 Service Unavailable -> rejected
         mock_sock.recv.return_value = b"HTTP/1.1 503 Service Unavailable\r\n\r\n"
         ok, lat, detail = network.test_ip("1.2.3.4", "example.com")
         self.assertFalse(ok)
-        self.assertIn("Ошибка прокси", detail)
+        self.assertIn("Ошибка прокси/блокировки", detail)
 
         # 403 Forbidden (Cloudflare block) -> rejected
         mock_sock.recv.return_value = b"HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\n\r\n"
         ok, lat, detail = network.test_ip("1.2.3.4", "example.com")
         self.assertFalse(ok)
-        self.assertIn("Ошибка прокси", detail)
+        self.assertIn("Ошибка прокси/блокировки", detail)
 
-        # 200 OK -> accepted
+        # 302 Redirect -> rejected
+        mock_sock.recv.return_value = b"HTTP/1.1 302 Found\r\nLocation: https://block.page/\r\n\r\n"
+        ok, lat, detail = network.test_ip("1.2.3.4", "example.com")
+        self.assertFalse(ok)
+        self.assertIn("Редирект", detail)
+
+        # Geo-block body -> rejected
+        mock_sock.recv.return_value = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{\"error\": \"User location is not supported\"}"
+        ok, lat, detail = network.test_ip("1.2.3.4", "daily-cloudcode-pa.googleapis.com")
+        self.assertFalse(ok)
+        self.assertIn("Геоблок", detail)
+
+        # HTML instead of JSON API -> rejected
+        mock_sock.recv.return_value = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>stub</html>"
+        ok, lat, detail = network.test_ip("1.2.3.4", "daily-cloudcode-pa.googleapis.com")
+        self.assertFalse(ok)
+        self.assertIn("HTML вместо ответа API", detail)
+
+        # 404 on Cloud Code API -> rejected
+        mock_sock.recv.return_value = b"HTTP/1.1 404 Not Found\r\nServer: ESF\r\n\r\nnot found"
+        ok, lat, detail = network.test_ip("1.2.3.4", "daily-cloudcode-pa.googleapis.com")
+        self.assertFalse(ok)
+        self.assertIn("Неожиданный статус API", detail)
+
+        # 401 without Google markers on Cloud Code API -> rejected
+        mock_sock.recv.return_value = b"HTTP/1.1 401 Unauthorized\r\nServer: custom\r\n\r\n{\"error\": \"nope\"}"
+        ok, lat, detail = network.test_ip("1.2.3.4", "daily-cloudcode-pa.googleapis.com")
+        self.assertFalse(ok)
+        self.assertIn("Ответ не от Google Cloud Code API", detail)
+
+        # Real Cloud Code 401 Unauthorized with ESF + JSON -> accepted
+        mock_sock.recv.return_value = (
+            b"HTTP/1.1 401 Unauthorized\r\n"
+            b"Server: ESF\r\n"
+            b"WWW-Authenticate: Bearer realm=\"https://accounts.google.com/\"\r\n"
+            b"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            b"{\"error\":{\"code\":401,\"message\":\"Request is missing required authentication credential.\"}}"
+        )
+        ok, lat, detail = network.test_ip("1.2.3.4", "daily-cloudcode-pa.googleapis.com")
+        self.assertTrue(ok)
+        self.assertIn("API OK", detail)
+
+        # TLS cert error -> rejected
+        mock_ctx.wrap_socket.side_effect = _ssl.SSLCertVerificationError("certificate verify failed")
+        ok, lat, detail = network.test_ip("1.2.3.4", "daily-cloudcode-pa.googleapis.com")
+        self.assertFalse(ok)
+        self.assertIn("Ошибка TLS-сертификата", detail)
+        mock_ctx.wrap_socket.side_effect = None
+
+        # Direct Google IP -> rejected immediately without connecting
+        mock_conn.reset_mock()
+        ok, lat, detail = network.test_ip("142.250.74.42", "daily-cloudcode-pa.googleapis.com")
+        self.assertFalse(ok)
+        self.assertIn("Google", detail)
+        mock_conn.assert_not_called()
+
+        # Generic domain 200 OK -> accepted
         mock_sock.recv.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
         ok, lat, detail = network.test_ip("1.2.3.4", "example.com")
         self.assertTrue(ok)
         self.assertEqual(detail, "HTTP/1.1 200 OK")
 
-        # 404 Not Found -> accepted (Google service response)
+        # Generic domain 404 Not Found -> accepted
         mock_sock.recv.return_value = b"HTTP/1.1 404 Not Found\r\nServer: gws\r\n\r\n"
         ok, lat, detail = network.test_ip("1.2.3.4", "example.com")
         self.assertTrue(ok)
@@ -563,15 +618,30 @@ class TestCLI(unittest.TestCase):
     def test_get_candidate_ips_doh_fallback_success(self, mock_dns, mock_doh, mock_dot):
         mock_dns.return_value = [{"server": "1.2.3.4", "dns_ip": "1.2.3.4", "ips": [], "error": "timeout"}]
         mock_dot.return_value = []
-        mock_doh.return_value = [{"server": "https://1.1.1.1/dns-query", "dns_ip": "https://1.1.1.1/dns-query", "ips": ["159.194.200.1"], "error": None, "doh": True}]
+        mock_doh.return_value = [
+            {"server": "https://doh.example.com/dns-query", "dns_ip": "https://doh.example.com/dns-query", "ips": ["198.51.100.10", "142.250.74.42"], "error": None, "doh": True}
+        ]
 
-        class DummyConfig:
+        # 1. Without explicit doh_servers, public DoH fallback must NOT run
+        class DummyNoDoh:
             smart_dns_servers = ["1.2.3.4"]
             nodes = []
 
-        cands, res = network.get_candidate_ips(DummyConfig(), "example.com")
-        self.assertEqual(cands, ["159.194.200.1"])
+        cands, res = network.get_candidate_ips(DummyNoDoh(), "example.com")
+        self.assertEqual(cands, [])
+        mock_doh.assert_not_called()
+
+        # 2. With explicit doh_servers, DoH fallback runs and filters Google IPs
+        class DummyExplicitDoh:
+            smart_dns_servers = ["1.2.3.4"]
+            doh_servers = ["https://doh.example.com/dns-query"]
+            nodes = []
+
+        cands, res = network.get_candidate_ips(DummyExplicitDoh(), "example.com")
+        self.assertEqual(cands, ["198.51.100.10"])
+        self.assertEqual(res.filtered_google_ips, ["142.250.74.42"])
         self.assertIn("SmartDNS (DoH)", str(res))
+        mock_doh.assert_called_once()
 
     @patch("core.system.set_entries")
     @patch("core.network.rank_ips")
@@ -733,7 +803,7 @@ class TestCLI(unittest.TestCase):
         mock_dot.reset_mock()
         mock_dns.return_value = [{"server": "dns.geohide.ru", "dns_ip": "1.2.3.4", "ips": [], "error": "timeout"}]
         mock_dot.return_value = [{"server": "tls://dns.geohide.ru", "dns_ip": "1.2.3.4", "ips": ["7.7.7.7"], "error": None, "dot": True}]
-        mock_doh.return_value = [{"server": "https://dns.geohide.ru/dns-query", "dns_ip": "https://dns.geohide.ru/dns-query", "ips": ["8.8.4.4"], "error": None, "doh": True}]
+        mock_doh.return_value = [{"server": "https://dns.geohide.ru/dns-query", "dns_ip": "https://dns.geohide.ru/dns-query", "ips": ["7.7.7.8"], "error": None, "doh": True}]
 
         class DomainAutoConfig:
             smart_dns_servers = ["dns.geohide.ru", "45.155.204.190", "dns.google", "https://dns.google/resolve"]
@@ -748,15 +818,13 @@ class TestCLI(unittest.TestCase):
             mock_doh.call_args.args[0],
             ["https://dns.google/resolve", "https://dns.geohide.ru/dns-query"],
         )
-        self.assertEqual(cands_dom, ["7.7.7.7", "8.8.4.4"])
+        self.assertEqual(cands_dom, ["7.7.7.7", "7.7.7.8"])
 
-        # Now verify DoT fallback when UDP and DoH fail
+        # Verify public DoT fallback does NOT run when dot_servers/doh_servers are empty
         mock_dns.reset_mock()
         mock_doh.reset_mock()
         mock_dot.reset_mock()
         mock_dns.return_value = [{"server": "1.2.3.4", "dns_ip": "1.2.3.4", "ips": [], "error": "timeout"}]
-        mock_doh.return_value = [{"server": "https://1.1.1.1/dns-query", "dns_ip": "https://1.1.1.1/dns-query", "ips": [], "error": "fail", "doh": True}]
-        mock_dot.return_value = [{"server": "tls://1.1.1.1", "dns_ip": "1.1.1.1", "ips": ["9.9.9.9"], "error": None, "dot": True}]
 
         class FallbackConfig:
             smart_dns_servers = ["1.2.3.4"]
@@ -765,8 +833,22 @@ class TestCLI(unittest.TestCase):
             nodes = []
 
         cands2, res2 = network.get_candidate_ips(FallbackConfig(), "example.com")
-        self.assertEqual(cands2, ["9.9.9.9"])
-        self.assertIn("SmartDNS (DoT)", str(res2))
+        self.assertEqual(cands2, [])
+        mock_dot.assert_not_called()
+        mock_doh.assert_not_called()
+
+        # Verify explicit dot_servers IS queried when configured
+        mock_dot.return_value = [{"server": "tls://dot.example.com", "dns_ip": "198.51.100.1", "ips": ["203.0.113.9"], "error": None, "dot": True}]
+
+        class ExplicitDotConfig:
+            smart_dns_servers = ["1.2.3.4"]
+            dot_servers = ["tls://dot.example.com"]
+            doh_servers = []
+            nodes = []
+
+        cands3, _ = network.get_candidate_ips(ExplicitDotConfig(), "example.com")
+        self.assertEqual(cands3, ["203.0.113.9"])
+        mock_dot.assert_called_once()
 
     def test_cli_print_dns_results_dot_tag(self):
         import ag as ag_cli
@@ -782,6 +864,142 @@ class TestCLI(unittest.TestCase):
         with patch.object(sys, "stdout", buf):
             ag_cli._print_dns_results(res_info)
         self.assertIn("DoT tls://1.1.1.1 (1.1.1.1)", buf.getvalue())
+
+    def test_config_sni_cache_path_default_and_custom(self):
+        cfg_file = self.temp_path / "cfg_default.json"
+        cfg_file.write_text("{}", encoding="utf-8")
+        cfg = Config(cfg_file)
+        self.assertEqual(cfg.sni_cache_path, (self.temp_path / "sni_cache.json").resolve())
+
+        cfg_custom = self.temp_path / "cfg_custom.json"
+        cfg_custom.write_text(json.dumps({"sni_cache_path": "cache/my_sni.json"}), encoding="utf-8")
+        cfg2 = Config(cfg_custom)
+        self.assertEqual(cfg2.sni_cache_path, (self.temp_path / "cache" / "my_sni.json").resolve())
+
+    def test_is_google_ip(self):
+        for ip in ("142.250.74.42", "172.217.114.4", "216.58.209.14", "74.125.206.100", "8.8.8.8", "34.100.1.1", "35.200.1.1", "2a00:1450:4001::1"):
+            self.assertTrue(network.is_google_ip(ip), f"Expected Google IP: {ip}")
+        for ip in ("198.51.100.10", "203.0.113.20", "10.0.0.1", "1.2.3.4", "not-an-ip", ""):
+            self.assertFalse(network.is_google_ip(ip), f"Expected non-Google IP: {ip}")
+
+    @patch("core.network.query_all_dns_servers")
+    def test_get_candidate_ips_filters_google_ips(self, mock_dns):
+        mock_dns.return_value = [
+            {"server": "192.0.2.1", "dns_ip": "192.0.2.1", "ips": ["142.250.74.42", "198.51.100.10", "172.217.114.4"], "error": None},
+            {"server": "192.0.2.2", "dns_ip": "192.0.2.2", "ips": ["216.58.209.14"], "error": None},
+        ]
+
+        class DummyConfig:
+            smart_dns_servers = ["192.0.2.1", "192.0.2.2"]
+            nodes = []
+
+        cands, res = network.get_candidate_ips(DummyConfig(), "daily-cloudcode-pa.googleapis.com")
+        self.assertEqual(cands, ["198.51.100.10"])
+        self.assertEqual(res.filtered_google_ips, ["142.250.74.42", "172.217.114.4", "216.58.209.14"])
+        self.assertEqual(res.dns_results[1]["ips"], [])
+        self.assertIn("Google", res.dns_results[1]["error"])
+
+    @patch("core.network.query_all_dns_servers")
+    def test_sni_cache_records_all_non_google_dns_ips_and_fallback(self, mock_dns):
+        cache_file = self.temp_path / "sni_cache.json"
+
+        class DummyConfig:
+            smart_dns_servers = ["192.0.2.53"]
+            nodes = []
+            sni_cache_path = cache_file
+
+        # 1. SmartDNS returns mix of non-Google and Google IPs -> cache only non-Google
+        mock_dns.return_value = [
+            {"server": "192.0.2.53", "dns_ip": "192.0.2.53", "ips": ["203.0.113.10", "203.0.113.20", "142.250.74.42"], "error": None}
+        ]
+        cands, res = network.get_candidate_ips(DummyConfig(), "daily-cloudcode-pa.googleapis.com")
+        self.assertEqual(cands, ["203.0.113.10", "203.0.113.20"])
+        self.assertTrue(cache_file.is_file())
+        saved = json.loads(cache_file.read_text(encoding="utf-8"))
+        self.assertIn("203.0.113.10", saved["entries"])
+        self.assertIn("203.0.113.20", saved["entries"])
+        self.assertNotIn("142.250.74.42", saved["entries"])
+
+        # 2. Mark 203.0.113.20 as verified -> should sort first
+        network.record_sni_cache(cache_file, {"203.0.113.20": ["verified"]}, domain="daily-cloudcode-pa.googleapis.com", mark_ok=True)
+        self.assertEqual(network.get_cached_sni_ips(cache_file), ["203.0.113.20", "203.0.113.10"])
+
+        # 3. SmartDNS goes down -> cached IPs returned as fallback
+        mock_dns.return_value = [
+            {"server": "192.0.2.53", "dns_ip": "192.0.2.53", "ips": [], "error": "timeout"}
+        ]
+        cands2, res2 = network.get_candidate_ips(DummyConfig(), "daily-cloudcode-pa.googleapis.com")
+        self.assertEqual(cands2, ["203.0.113.20", "203.0.113.10"])
+        self.assertIn("кэш SNI", str(res2))
+
+        # 4. Corrupt cache file does not crash
+        cache_file.write_text("{corrupt json", encoding="utf-8")
+        self.assertEqual(network.get_cached_sni_ips(cache_file), [])
+
+    @patch("core.network.test_ip")
+    def test_multi_domain_check_requires_all_domains(self, mock_test_ip):
+        doms = ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]
+
+        def fake_test(ip, dom, port=443, timeout=2.5):
+            if ip == "10.0.0.1":
+                return (True, 20.0, "API OK") if dom == doms[0] else (False, 0.0, "timeout")
+            if ip == "10.0.0.2":
+                return True, 30.0, "API OK"
+            return False, 0.0, "fail"
+
+        mock_test_ip.side_effect = fake_test
+        ranked = network.rank_ips(["10.0.0.1", "10.0.0.2"], doms)
+        self.assertEqual(ranked, [("10.0.0.2", 30.0)])
+
+        results = network.check_all_ips(["10.0.0.1", "10.0.0.2"], doms)
+        by_ip = {r["ip"]: r for r in results}
+        self.assertFalse(by_ip["10.0.0.1"]["ok"])
+        self.assertIn(doms[1], by_ip["10.0.0.1"]["detail"])
+        self.assertTrue(by_ip["10.0.0.2"]["ok"])
+
+    @patch("core.system.set_entries")
+    @patch("core.network.rank_ips")
+    @patch("core.network.get_candidate_ips")
+    @patch("core.network.test_ip_with_retries")
+    @patch("core.system.get_active_entries")
+    def test_check_and_heal_replaces_google_ip_and_dead_secondary(
+        self, mock_get_active, mock_test, mock_cands, mock_rank, mock_set
+    ):
+        class DummyConfig:
+            domains = ["daily-cloudcode-pa.googleapis.com"]
+            check_port = 443
+            check_timeout = 2.5
+            check_retries = 1
+            check_retry_delay = 0.0
+            max_hosts_ips = 2
+
+        # 1. Google IP in hosts triggers immediate heal
+        mock_get_active.return_value = [("142.250.74.42", "daily-cloudcode-pa.googleapis.com")]
+        mock_test.return_value = (False, 0.0, "Прямой IP Google (не SNI-прокси)")
+        mock_cands.return_value = (["198.51.100.10"], "SmartDNS OK")
+        mock_rank.return_value = [("198.51.100.10", 25.0)]
+        mock_set.return_value = (True, "Hosts updated")
+
+        st, msg = network.check_and_heal(DummyConfig(), quiet=True)
+        self.assertEqual(st, "HEALED")
+        mock_set.assert_called_with([("198.51.100.10", "daily-cloudcode-pa.googleapis.com")])
+
+        # 2. Primary healthy, secondary dead -> heals and drops dead secondary
+        mock_set.reset_mock()
+        mock_get_active.return_value = [
+            ("10.0.0.1", "daily-cloudcode-pa.googleapis.com"),
+            ("10.0.0.2", "daily-cloudcode-pa.googleapis.com"),
+        ]
+        mock_test.side_effect = [
+            (True, 15.0, "API OK"),
+            (False, 0.0, "timeout"),
+        ]
+        mock_cands.return_value = (["10.0.0.1", "10.0.0.2"], "SmartDNS OK")
+        mock_rank.return_value = [("10.0.0.1", 15.0)]
+
+        st2, msg2 = network.check_and_heal(DummyConfig(), quiet=True)
+        self.assertEqual(st2, "HEALED")
+        mock_set.assert_called_once_with([("10.0.0.1", "daily-cloudcode-pa.googleapis.com")])
 
 
 if __name__ == "__main__":
