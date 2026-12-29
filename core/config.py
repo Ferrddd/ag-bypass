@@ -99,13 +99,14 @@ class Config:
         self.smart_dns_dot_port = _parse_int(dns_dict.get("dot_port"), 853, 1, 65535)
         self.smart_dns_timeout = _parse_float(dns_dict.get("timeout_seconds"), 3.0)
 
-        # Статические узлы
+        # Статические узлы и чёрный список IP
         nodes = cfg.get("nodes")
         if isinstance(nodes, str):
             nodes = [nodes]
         elif not isinstance(nodes, list):
             nodes = []
         self.nodes = [str(x).strip() for x in nodes if str(x).strip()]
+        self.deny_ips = _parse_str_list(cfg.get("deny_ips") or cfg.get("blocked_ips"))
 
         # Домены и эндпоинт
         doms = cfg.get("domains")
@@ -134,6 +135,26 @@ class Config:
         self.check_interval_minutes = _parse_int(hc.get("interval_minutes"), 2)
         self.check_retries = _parse_int(hc.get("retries"), 3)
         self.check_retry_delay = _parse_float(hc.get("retry_delay_seconds"), 1.0, allow_zero=True)
+
+        raw_geo_check = hc.get("geo_check", True)
+        if isinstance(raw_geo_check, bool):
+            geo_check_enabled = raw_geo_check
+        elif isinstance(raw_geo_check, str):
+            geo_check_enabled = raw_geo_check.strip().lower() not in ("false", "0", "no", "off")
+        elif isinstance(raw_geo_check, (int, float)):
+            geo_check_enabled = bool(raw_geo_check)
+        else:
+            geo_check_enabled = True
+        self.geo_check_domain = (
+            str(hc.get("geo_check_domain") or "notebooklm.google.com").strip()
+            if geo_check_enabled
+            else None
+        )
+        raw_geo_strict = hc.get("geo_check_strict", False)
+        if isinstance(raw_geo_strict, str):
+            self.geo_check_strict = raw_geo_strict.strip().lower() in ("true", "1", "yes", "on")
+        else:
+            self.geo_check_strict = bool(raw_geo_strict)
 
     def validate(self) -> list[str]:
         errs = []

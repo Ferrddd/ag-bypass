@@ -1001,6 +1001,238 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(st2, "HEALED")
         mock_set.assert_called_once_with([("10.0.0.1", "daily-cloudcode-pa.googleapis.com")])
 
+    def _mock_tls_response(self, raw_bytes: bytes):
+        class FakeSock:
+            def __init__(self, data):
+                self._data = data
+                self._sent = False
+
+            def settimeout(self, t):
+                pass
+
+            def sendall(self, data):
+                pass
+
+            def recv(self, n):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return self._data[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        fake_ctx = MagicMock()
+        fake_ctx.wrap_socket.return_value = FakeSock(raw_bytes)
+        fake_raw = MagicMock()
+        fake_raw.__enter__.return_value = fake_raw
+        return fake_ctx, fake_raw
+
+    def test_probe_geo_egress_statuses(self):
+        import ssl
+
+        # 1. 301 redirect to supported destination -> OK
+        ctx, raw = self._mock_tls_response(
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://notebook.google.com/\r\nContent-Length: 0\r\n\r\n"
+        )
+        with patch("ssl.create_default_context", return_value=ctx), patch("socket.create_connection", return_value=raw):
+            st, det = network.probe_geo_egress("203.0.113.10")
+        self.assertEqual(st, "OK")
+        self.assertEqual(det, "Geo OK")
+
+        # 2. 302 location=unsupported -> BLOCKED
+        ctx, raw = self._mock_tls_response(
+            b"HTTP/1.1 302 Found\r\nLocation: https://notebooklm.google?location=unsupported\r\nContent-Length: 0\r\n\r\n"
+        )
+        with patch("ssl.create_default_context", return_value=ctx), patch("socket.create_connection", return_value=raw):
+            st, det = network.probe_geo_egress("203.0.113.11")
+        self.assertEqual(st, "BLOCKED")
+        self.assertIn("location=unsupported", det)
+
+        # 3. 403 / 451 / block body -> BLOCKED
+        for payload in (
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 451 Unavailable For Legal Reasons\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nUser location is not supported",
+        ):
+            ctx, raw = self._mock_tls_response(payload)
+            with patch("ssl.create_default_context", return_value=ctx), patch("socket.create_connection", return_value=raw):
+                st, _ = network.probe_geo_egress("203.0.113.12")
+            self.assertEqual(st, "BLOCKED")
+
+        # 4. Captcha redirect (/sorry) -> UNKNOWN
+        ctx, raw = self._mock_tls_response(
+            b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com/sorry/index?continue=x\r\nContent-Length: 0\r\n\r\n"
+        )
+        with patch("ssl.create_default_context", return_value=ctx), patch("socket.create_connection", return_value=raw):
+            st, det = network.probe_geo_egress("203.0.113.13")
+        self.assertEqual(st, "UNKNOWN")
+        self.assertIn("sorry", det)
+
+        # 5. SSLError and TimeoutError -> UNKNOWN
+        with patch("socket.create_connection", side_effect=ssl.SSLError("EOF")):
+            st, _ = network.probe_geo_egress("203.0.113.14")
+        self.assertEqual(st, "UNKNOWN")
+
+        with patch("socket.create_connection", side_effect=TimeoutError("timed out")):
+            st, _ = network.probe_geo_egress("203.0.113.15")
+        self.assertEqual(st, "UNKNOWN")
+
+    @patch("core.network.probe_geo_egress")
+    @patch("core.network.test_ip")
+    def test_geo_egress_filtering_and_ranking(self, mock_test_ip, mock_geo):
+        doms = ["daily-cloudcode-pa.googleapis.com"]
+
+        def fake_api(ip, dom, port=443, timeout=2.5):
+            lats = {"10.0.0.1": 10.0, "10.0.0.2": 20.0, "10.0.0.3": 80.0}
+            return True, lats[ip], "API OK"
+
+        def fake_geo(ip, port=443, timeout=2.5, domain="notebooklm.google.com"):
+            return {
+                "10.0.0.1": ("BLOCKED", "location=unsupported"),
+                "10.0.0.2": ("UNKNOWN", "geo-домен не проксируется"),
+                "10.0.0.3": ("OK", "Geo OK"),
+            }[ip]
+
+        mock_test_ip.side_effect = fake_api
+        mock_geo.side_effect = fake_geo
+
+        # Default (non-strict): rejects BLOCKED, ranks GEO OK strictly above faster UNKNOWN
+        results = network.check_all_ips(
+            ["10.0.0.1", "10.0.0.2", "10.0.0.3"],
+            doms,
+            geo_check_domain="notebooklm.google.com",
+            geo_check_strict=False,
+        )
+        self.assertEqual([r["ip"] for r in results], ["10.0.0.3", "10.0.0.2", "10.0.0.1"])
+        by_ip = {r["ip"]: r for r in results}
+        self.assertTrue(by_ip["10.0.0.3"]["ok"])
+        self.assertTrue(by_ip["10.0.0.3"]["geo_verified"])
+        self.assertTrue(by_ip["10.0.0.2"]["ok"])
+        self.assertFalse(by_ip["10.0.0.2"]["geo_verified"])
+        self.assertFalse(by_ip["10.0.0.1"]["ok"])
+        self.assertTrue(by_ip["10.0.0.1"]["geo_blocked"])
+        self.assertEqual(
+            network.rank_ips(
+                ["10.0.0.1", "10.0.0.2", "10.0.0.3"],
+                doms,
+                geo_check_domain="notebooklm.google.com",
+                geo_check_strict=False,
+            ),
+            [("10.0.0.3", 80.0), ("10.0.0.2", 20.0)],
+        )
+
+        # Strict mode: also rejects UNKNOWN
+        ranked_strict = network.rank_ips(
+            ["10.0.0.1", "10.0.0.2", "10.0.0.3"],
+            doms,
+            geo_check_domain="notebooklm.google.com",
+            geo_check_strict=True,
+        )
+        self.assertEqual(ranked_strict, [("10.0.0.3", 80.0)])
+
+    @patch("core.network.query_all_dns_servers")
+    def test_deny_ips_config_candidates_and_probe(self, mock_dns):
+        cache_file = self.temp_path / "deny_cache.json"
+        network.record_sni_cache(
+            cache_file,
+            {"203.0.113.5": ["old"], "203.0.113.6": ["old"]},
+            domain="daily-cloudcode-pa.googleapis.com",
+            mark_ok=True,
+        )
+        cfg_file = self.temp_path / "deny_cfg.json"
+        cfg_file.write_text(
+            json.dumps({
+                "smart_dns": {"servers": ["192.0.2.53"]},
+                "nodes": ["203.0.113.5", "203.0.113.7"],
+                "deny_ips": ["203.0.113.5"],
+                "sni_cache_path": str(cache_file),
+                "healthcheck": {"geo_check": False, "geo_check_strict": True},
+            }),
+            encoding="utf-8",
+        )
+        cfg = Config(cfg_file)
+        self.assertEqual(cfg.deny_ips, ["203.0.113.5"])
+        self.assertIsNone(cfg.geo_check_domain)
+        self.assertTrue(cfg.geo_check_strict)
+
+        mock_dns.return_value = [
+            {"server": "192.0.2.53", "dns_ip": "192.0.2.53", "ips": ["203.0.113.5", "203.0.113.8"], "error": None}
+        ]
+        cands, res = network.get_candidate_ips(cfg, "daily-cloudcode-pa.googleapis.com")
+        self.assertNotIn("203.0.113.5", cands)
+        self.assertIn("203.0.113.8", cands)
+        self.assertIn("203.0.113.7", cands)
+        self.assertIn("203.0.113.6", cands)
+        self.assertEqual(res.filtered_denied_ips, ["203.0.113.5"])
+
+        ok, _, det = network.test_ip_domains("203.0.113.5", ["daily-cloudcode-pa.googleapis.com"], deny_ips=cfg.deny_ips)
+        self.assertFalse(ok)
+        self.assertIn("deny_ips", det)
+
+    def test_demote_sni_cache_clears_last_ok_without_deleting_entry(self):
+        cache_file = self.temp_path / "demote_cache.json"
+        network.record_sni_cache(
+            cache_file,
+            {"203.0.113.20": ["src1"], "203.0.113.21": ["src2"]},
+            domain="daily-cloudcode-pa.googleapis.com",
+            mark_ok=True,
+        )
+        demoted = network.demote_sni_cache(cache_file, ["203.0.113.20", "198.51.100.99"])
+        self.assertEqual(demoted, ["203.0.113.20"])
+        saved = network.load_sni_cache(cache_file)["entries"]
+        self.assertIn("203.0.113.20", saved)
+        self.assertIsNone(saved["203.0.113.20"]["last_ok"])
+        self.assertIsNotNone(saved["203.0.113.21"]["last_ok"])
+        self.assertEqual(network.get_cached_sni_ips(cache_file), ["203.0.113.21", "203.0.113.20"])
+
+    @patch("core.system.set_entries")
+    @patch("core.network.probe_geo_egress")
+    @patch("core.network.test_ip")
+    @patch("core.network.get_candidate_ips")
+    @patch("core.system.get_active_entries")
+    def test_check_and_heal_replaces_geo_blocked_active_ip_and_demotes_cache(
+        self, mock_get_active, mock_cands, mock_test_ip, mock_geo, mock_set
+    ):
+        cache_file = self.temp_path / "heal_geo_cache.json"
+        network.record_sni_cache(
+            cache_file,
+            {"10.0.0.1": ["hosts"]},
+            domain="daily-cloudcode-pa.googleapis.com",
+            mark_ok=True,
+        )
+
+        class GeoConfig:
+            domains = ["daily-cloudcode-pa.googleapis.com"]
+            check_port = 443
+            check_timeout = 2.5
+            check_retries = 3
+            check_retry_delay = 0.0
+            max_hosts_ips = 1
+            sni_cache_path = cache_file
+            geo_check_domain = "notebooklm.google.com"
+            geo_check_strict = False
+            deny_ips = []
+
+        mock_get_active.return_value = [("10.0.0.1", "daily-cloudcode-pa.googleapis.com")]
+        mock_cands.return_value = (["10.0.0.1", "10.0.0.2"], "SmartDNS OK")
+        mock_test_ip.return_value = (True, 25.0, "API OK")
+        mock_geo.side_effect = lambda ip, port=443, timeout=2.5, domain="notebooklm.google.com": (
+            ("BLOCKED", "location=unsupported") if ip == "10.0.0.1" else ("OK", "Geo OK")
+        )
+        mock_set.return_value = (True, "Hosts updated")
+
+        st, msg = network.check_and_heal(GeoConfig(), quiet=True)
+        self.assertEqual(st, "HEALED")
+        self.assertIn("10.0.0.2", msg)
+        mock_set.assert_called_once_with([("10.0.0.2", "daily-cloudcode-pa.googleapis.com")])
+        saved = network.load_sni_cache(cache_file)["entries"]
+        self.assertIsNone(saved["10.0.0.1"]["last_ok"])
+        self.assertIsNotNone(saved["10.0.0.2"]["last_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

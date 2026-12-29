@@ -77,6 +77,16 @@ _BLOCK_BODY_MARKERS = (
     "ddos-guard",
 )
 
+DEFAULT_GEO_CHECK_DOMAIN = "notebooklm.google.com"
+_GEO_BLOCK_REDIRECT_MARKERS = (
+    "location=unsupported",
+    "location%3dunsupported",
+    "/unsupported-country",
+    "/unsupported_country",
+    "/available-regions",
+    "region-not-supported",
+)
+
 _GOOGLE_API_SERVERS = ("esf", "gws", "scaffolding", "sffe", "gse")
 _NON_GOOGLE_PROXY_SERVERS = (
     "nginx", "apache", "cloudflare", "ddos-guard", "squid", "lighttpd", "caddy", "iis"
@@ -251,6 +261,28 @@ def record_sni_cache(
     if recorded:
         save_sni_cache(cache_path, cache)
     return recorded
+
+
+def demote_sni_cache(cache_path: Path | str | None, ips: list[str]) -> list[str]:
+    """Сбрасывает last_ok в кэше для узлов с геоблоком (не удаляя запись)."""
+    if not cache_path or not ips:
+        return []
+    targets = {str(ip).strip() for ip in ips if str(ip).strip()}
+    if not targets:
+        return []
+    cache = load_sni_cache(cache_path)
+    entries = cache.get("entries") or {}
+    demoted: list[str] = []
+    for ip in targets:
+        meta = entries.get(ip)
+        if isinstance(meta, dict) and meta.get("last_ok"):
+            updated = dict(meta)
+            updated["last_ok"] = None
+            entries[ip] = updated
+            demoted.append(ip)
+    if demoted:
+        save_sni_cache(cache_path, cache)
+    return demoted
 
 
 def get_cached_sni_ips(cache_path: Path | str | None) -> list[str]:
@@ -628,11 +660,13 @@ class ResolutionResult:
         config_nodes: list[str],
         cached_ips: list[str] | None = None,
         filtered_google_ips: list[str] | None = None,
+        filtered_denied_ips: list[str] | None = None,
     ):
         self.summary, self.dns_results = summary, dns_results
         self.candidate_ips, self.config_nodes = candidate_ips, config_nodes
         self.cached_ips = list(cached_ips or [])
         self.filtered_google_ips = list(filtered_google_ips or [])
+        self.filtered_denied_ips = list(filtered_denied_ips or [])
 
     def __str__(self) -> str:
         return self.summary
@@ -656,6 +690,7 @@ def get_candidate_ips(config, domain: str) -> tuple[list[str], ResolutionResult]
     udp_port = getattr(config, "smart_dns_port", 53)
     dot_port = getattr(config, "smart_dns_dot_port", 853)
     cache_path = getattr(config, "sni_cache_path", None)
+    deny_set = {str(ip).strip() for ip in (getattr(config, "deny_ips", None) or []) if str(ip).strip()}
 
     explicit_doh = [s for s in all_servers if s.lower().startswith(("http://", "https://"))]
     explicit_dot_from_smart = [s for s in all_servers if _is_dot_server(s)]
@@ -720,29 +755,59 @@ def get_candidate_ips(config, domain: str) -> tuple[list[str], ResolutionResult]
 
     working = [r for r in dns_results if r["ips"]]
 
-    # Cache ALL non-Google IPs returned by SmartDNS / DoT / DoH (even if currently offline)
+    denied_from_dns: list[str] = []
+    if deny_set:
+        for r in dns_results:
+            kept: list[str] = []
+            dropped: list[str] = []
+            for ip in r.get("ips", []):
+                if ip in deny_set:
+                    dropped.append(ip)
+                    if ip not in denied_from_dns:
+                        denied_from_dns.append(ip)
+                else:
+                    kept.append(ip)
+            if dropped:
+                r["ips"] = kept
+                r["filtered_denied_ips"] = dropped
+                if not kept and not r.get("error"):
+                    r["error"] = f"IP в списке deny_ips ({', '.join(dropped)}) — отброшено"
+        dns_ips = list(dict.fromkeys(ip for r in dns_results for ip in r["ips"]))
+
+    # Cache ALL non-Google, non-denied IPs returned by SmartDNS / DoT / DoH (even if currently offline)
     ip_sources: dict[str, list[str]] = {}
     for r in dns_results:
         srv = str(r.get("server") or "").strip()
         for ip in r.get("ips", []):
+            if ip in deny_set:
+                continue
             src_list = ip_sources.setdefault(ip, [])
             if srv and srv not in src_list:
                 src_list.append(srv)
     if ip_sources and cache_path:
         record_sni_cache(cache_path, ip_sources, domain=domain, mark_ok=False)
 
-    cached_ips = get_cached_sni_ips(cache_path) if cache_path else []
-    valid_nodes, google_nodes = filter_non_google_ips(list(getattr(config, "nodes", [])))
+    raw_cached_ips = get_cached_sni_ips(cache_path) if cache_path else []
+    cached_ips = [ip for ip in raw_cached_ips if ip not in deny_set]
+    denied_from_cache = [ip for ip in raw_cached_ips if ip in deny_set]
+
+    raw_valid_nodes, google_nodes = filter_non_google_ips(list(getattr(config, "nodes", [])))
+    valid_nodes = [ip for ip in raw_valid_nodes if ip not in deny_set]
+    denied_from_nodes = [ip for ip in raw_valid_nodes if ip in deny_set]
+
     all_filtered_google = list(
         dict.fromkeys(
             [ip for r in dns_results for ip in r.get("filtered_google_ips", [])] + google_nodes
         )
     )
+    all_filtered_denied = list(
+        dict.fromkeys(denied_from_dns + denied_from_nodes + denied_from_cache)
+    )
 
-    combined = list(dict.fromkeys(dns_ips + valid_nodes + cached_ips))
+    combined = list(dict.fromkeys(ip for ip in (dns_ips + valid_nodes + cached_ips) if ip not in deny_set))
 
     parts: list[str] = []
-    if working:
+    if working and dns_ips:
         if doh_fallback_used:
             prefix = "SmartDNS (DoH)"
         elif dot_fallback_used:
@@ -757,11 +822,13 @@ def get_candidate_ips(config, domain: str) -> tuple[list[str], ResolutionResult]
 
     if parts:
         summary = " + ".join(parts)
-        if not working and dns_results:
+        if not dns_ips and dns_results:
             summary += " (все DNS/DoT/DoH не вернули SNI)"
     elif dns_results:
         if all_filtered_google:
             summary = f"Все настроенные DNS/DoT/DoH-серверы ({len(dns_results)}) вернули только IP Google ({len(all_filtered_google)} отброшено)"
+        elif all_filtered_denied:
+            summary = f"Все найденные IP ({len(all_filtered_denied)}) находятся в списке deny_ips"
         else:
             summary = f"Все настроенные DNS/DoT/DoH-серверы ({len(dns_results)}) не вернули записей"
     else:
@@ -774,6 +841,7 @@ def get_candidate_ips(config, domain: str) -> tuple[list[str], ResolutionResult]
         valid_nodes,
         cached_ips=cached_ips,
         filtered_google_ips=all_filtered_google,
+        filtered_denied_ips=all_filtered_denied,
     )
 
 
@@ -955,66 +1023,261 @@ def _normalize_domains(domains: str | list[str]) -> list[str]:
     return result
 
 
-def test_ip_domains(ip: str, domains: str | list[str], port: int = 443, timeout: float = 2.5) -> tuple[bool, float, str]:
-    """Проверяет узел сразу по всем указанным доменам (все должны пройти проверку)."""
+def probe_geo_egress(
+    ip: str,
+    port: int = 443,
+    timeout: float = 2.5,
+    domain: str = DEFAULT_GEO_CHECK_DOMAIN,
+) -> tuple[str, str]:
+    """Проверяет реальную геолокацию выхода SNI-прокси через неавторизованный geo-оракул Google."""
     if not ip or not is_valid_ip(ip):
-        return False, 0.0, "Некорректный IP"
-    if is_google_ip(ip):
-        return False, 0.0, "Прямой IP Google (не SNI-прокси)"
+        return "UNKNOWN", "Некорректный IP"
+    clean_ip = str(ip).strip()
+    if is_google_ip(clean_ip):
+        return "BLOCKED", "Прямой IP Google"
+    clean_dom = str(domain or "").strip()
+    if not clean_dom or any(c in clean_dom for c in ("\r", "\n", " ", "\t")):
+        return "UNKNOWN", "Некорректный geo-домен"
+    try:
+        p = int(port)
+        if not (1 <= p <= 65535):
+            return "UNKNOWN", "Некорректный порт"
+    except (ValueError, TypeError):
+        return "UNKNOWN", "Некорректный порт"
+
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        try:
+            ctx.set_alpn_protocols(["http/1.1"])
+        except Exception:
+            pass
+        with socket.create_connection((clean_ip, p), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=clean_dom) as s:
+                s.settimeout(timeout)
+                req = (
+                    f"GET / HTTP/1.1\r\n"
+                    f"Host: {clean_dom}\r\n"
+                    f"User-Agent: ag-bypass/2.0\r\n"
+                    f"Connection: close\r\n\r\n"
+                )
+                s.sendall(req.encode("ascii"))
+                resp = _read_http_response(s)
+                if not resp:
+                    return "UNKNOWN", "Пустой ответ"
+                status_line, code, headers, body = _parse_http_response(resp)
+                if code is None:
+                    return "UNKNOWN", "Некорректный HTTP-ответ"
+
+                loc = headers.get("location", "").lower()
+                body_lower = body.lower()
+                if any(m in loc for m in _GEO_BLOCK_REDIRECT_MARKERS):
+                    return "BLOCKED", f"location=unsupported ({status_line})"
+                if any(m in body_lower for m in _BLOCK_BODY_MARKERS):
+                    return "BLOCKED", f"геоблок в ответе ({status_line})"
+                if code in (403, 451):
+                    return "BLOCKED", f"геоблок/отказ ({status_line})"
+
+                if 300 <= code < 400:
+                    if "/sorry" in loc:
+                        return "UNKNOWN", "captcha (/sorry)"
+                    if loc:
+                        return "OK", "Geo OK"
+                    return "UNKNOWN", f"редирект без Location ({status_line})"
+
+                if code == 200:
+                    server_hdr = headers.get("server", "").lower()
+                    if server_hdr and any(tok in server_hdr for tok in _NON_GOOGLE_PROXY_SERVERS):
+                        return "UNKNOWN", f"сторонний прокси ({headers['server']})"
+                    return "OK", "Geo OK"
+
+                return "UNKNOWN", status_line
+    except (ssl.SSLError, OSError):
+        return "UNKNOWN", "geo-домен не проксируется"
+    except Exception:
+        return "UNKNOWN", "geo-домен не проксируется"
+
+
+def _test_ip_domains_detailed(
+    ip: str,
+    domains: str | list[str],
+    port: int = 443,
+    timeout: float = 2.5,
+    geo_check_domain: str | None = None,
+    geo_check_strict: bool = False,
+    deny_ips: list[str] | set[str] | None = None,
+) -> tuple[bool, float, str, bool, bool]:
+    """Проверяет узел по всем доменам и (опционально) по geo-оракулу выхода.
+
+    Возвращает: (ok, avg_latency_ms, detail, geo_verified, geo_blocked).
+    """
+    if not ip or not is_valid_ip(ip):
+        return False, 0.0, "Некорректный IP", False, False
+    clean_ip = str(ip).strip()
+    if deny_ips and clean_ip in {str(x).strip() for x in deny_ips if str(x).strip()}:
+        return False, 0.0, "IP в списке deny_ips", False, False
+    if is_google_ip(clean_ip):
+        return False, 0.0, "Прямой IP Google (не SNI-прокси)", False, False
     dom_list = _normalize_domains(domains)
     if not dom_list:
-        return False, 0.0, "Некорректный домен"
+        return False, 0.0, "Некорректный домен", False, False
     lats: list[float] = []
     last_detail = ""
     for dom in dom_list:
-        ok, lat, detail = test_ip(ip, dom, port=port, timeout=timeout)
+        ok, lat, detail = test_ip(clean_ip, dom, port=port, timeout=timeout)
         if not ok:
-            return False, 0.0, f"{dom}: {detail}" if len(dom_list) > 1 else detail
+            msg = f"{dom}: {detail}" if len(dom_list) > 1 else detail
+            return False, 0.0, msg, False, False
         lats.append(lat)
         last_detail = detail
     avg_lat = sum(lats) / len(lats)
-    if len(dom_list) == 1:
-        return True, avg_lat, last_detail
-    return True, avg_lat, f"OK ({len(dom_list)}/{len(dom_list)} доменов, {last_detail})"
+    base_detail = last_detail if len(dom_list) == 1 else f"OK ({len(dom_list)}/{len(dom_list)} доменов, {last_detail})"
+
+    geo_dom = str(geo_check_domain or "").strip()
+    if not geo_dom:
+        return True, avg_lat, base_detail, False, False
+
+    geo_status, geo_detail = probe_geo_egress(clean_ip, port=port, timeout=timeout, domain=geo_dom)
+    if geo_status == "BLOCKED":
+        return False, 0.0, f"Геоблок выхода ({geo_dom}: {geo_detail})", False, True
+    if geo_status == "OK":
+        return True, avg_lat, f"{base_detail}, Geo OK", True, False
+    if geo_check_strict:
+        return False, 0.0, f"Не подтверждён регион ({geo_dom}: {geo_detail})", False, False
+    return True, avg_lat, f"{base_detail}, Geo: не проверен", False, False
+
+
+def test_ip_domains(
+    ip: str,
+    domains: str | list[str],
+    port: int = 443,
+    timeout: float = 2.5,
+    geo_check_domain: str | None = None,
+    geo_check_strict: bool = False,
+    deny_ips: list[str] | set[str] | None = None,
+) -> tuple[bool, float, str]:
+    """Проверяет узел сразу по всем указанным доменам (все должны пройти проверку)."""
+    ok, avg_lat, detail, _, _ = _test_ip_domains_detailed(
+        ip,
+        domains,
+        port=port,
+        timeout=timeout,
+        geo_check_domain=geo_check_domain,
+        geo_check_strict=geo_check_strict,
+        deny_ips=deny_ips,
+    )
+    return ok, avg_lat, detail
 
 
 def test_ip_with_retries(
-    ip: str, domain: str | list[str], port: int = 443, timeout: float = 2.5, retries: int = 3, delay: float = 1.0
+    ip: str,
+    domain: str | list[str],
+    port: int = 443,
+    timeout: float = 2.5,
+    retries: int = 3,
+    delay: float = 1.0,
+    geo_check_domain: str | None = None,
+    geo_check_strict: bool = False,
+    deny_ips: list[str] | set[str] | None = None,
 ) -> tuple[bool, float, str]:
-    if is_google_ip(ip):
+    clean_ip = str(ip or "").strip()
+    if deny_ips and clean_ip in {str(x).strip() for x in deny_ips if str(x).strip()}:
+        return False, 0.0, "IP в списке deny_ips"
+    if is_google_ip(clean_ip):
         return False, 0.0, "Прямой IP Google (не SNI-прокси)"
     err = ""
     attempts = max(1, retries)
     for attempt in range(attempts):
-        ok, lat, detail = test_ip_domains(ip, domain, port, timeout)
+        ok, lat, detail, _, geo_blocked = _test_ip_domains_detailed(
+            clean_ip,
+            domain,
+            port=port,
+            timeout=timeout,
+            geo_check_domain=geo_check_domain,
+            geo_check_strict=geo_check_strict,
+            deny_ips=deny_ips,
+        )
         if ok:
             return True, lat, detail
+        if geo_blocked:
+            return False, 0.0, detail
         err = detail
         if attempt < attempts - 1:
             time.sleep(max(0.0, delay))
     return False, 0.0, f"Не ответил после {attempts} попыток ({err})"
 
 
-def check_all_ips(ips: list[str], domain: str | list[str], port: int = 443, timeout: float = 2.5) -> list[dict]:
+def check_all_ips(
+    ips: list[str],
+    domain: str | list[str],
+    port: int = 443,
+    timeout: float = 2.5,
+    geo_check_domain: str | None = None,
+    geo_check_strict: bool = False,
+    deny_ips: list[str] | set[str] | None = None,
+) -> list[dict]:
     if not ips:
         return []
     unique_ips = list(dict.fromkeys(ips))
     with ThreadPoolExecutor(max_workers=min(len(unique_ips), 20)) as ex:
-        futs = {ex.submit(test_ip_domains, ip, domain, port, timeout): ip for ip in unique_ips}
+        futs = {
+            ex.submit(
+                _test_ip_domains_detailed,
+                ip,
+                domain,
+                port,
+                timeout,
+                geo_check_domain,
+                geo_check_strict,
+                deny_ips,
+            ): ip
+            for ip in unique_ips
+        }
         results = []
         for f in as_completed(futs):
             ip = futs[f]
             try:
-                ok, lat, detail = f.result()
+                ok, lat, detail, geo_verified, geo_blocked = f.result()
             except Exception as e:
-                ok, lat, detail = False, 0.0, str(e)
-            results.append({"ip": ip, "ok": ok, "latency_ms": lat if ok else 0.0, "detail": detail})
+                ok, lat, detail, geo_verified, geo_blocked = False, 0.0, str(e), False, False
+            results.append({
+                "ip": ip,
+                "ok": ok,
+                "latency_ms": lat if ok else 0.0,
+                "detail": detail,
+                "geo_verified": geo_verified,
+                "geo_blocked": geo_blocked,
+            })
     order = {ip: i for i, ip in enumerate(unique_ips)}
-    return sorted(results, key=lambda x: (not x["ok"], x["latency_ms"], order.get(x["ip"], 0)))
+    return sorted(
+        results,
+        key=lambda x: (not x["ok"], not x.get("geo_verified", False), x["latency_ms"], order.get(x["ip"], 0)),
+    )
 
 
-def rank_ips(ips: list[str], domain: str | list[str], port: int = 443, timeout: float = 2.5) -> list[tuple[str, float]]:
-    return [(r["ip"], r["latency_ms"]) for r in check_all_ips(ips, domain, port, timeout) if r["ok"]]
+def rank_ips(
+    ips: list[str],
+    domain: str | list[str],
+    port: int = 443,
+    timeout: float = 2.5,
+    geo_check_domain: str | None = None,
+    geo_check_strict: bool = False,
+    deny_ips: list[str] | set[str] | None = None,
+) -> list[tuple[str, float]]:
+    return [
+        (r["ip"], r["latency_ms"])
+        for r in check_all_ips(
+            ips,
+            domain,
+            port=port,
+            timeout=timeout,
+            geo_check_domain=geo_check_domain,
+            geo_check_strict=geo_check_strict,
+            deny_ips=deny_ips,
+        )
+        if r["ok"]
+    ]
 
 
 # =====================================================================
@@ -1035,6 +1298,10 @@ def check_and_heal(config, quiet: bool = False) -> tuple[str, str]:
     cur_ips = list(dict.fromkeys(ip for ip, _ in entries))
     primary_ip = cur_ips[0] if cur_ips else entries[0][0]
     cache_path = getattr(config, "sni_cache_path", None)
+    geo_domain = getattr(config, "geo_check_domain", None)
+    geo_strict = bool(getattr(config, "geo_check_strict", False))
+    deny_ips = list(getattr(config, "deny_ips", None) or [])
+    deny_set = {str(ip).strip() for ip in deny_ips if str(ip).strip()}
 
     mapped_pairs = {(ip, d) for ip, d in entries}
     missing_domains = any((ip, d) not in mapped_pairs for ip in cur_ips for d in target_domains)
@@ -1042,6 +1309,7 @@ def check_and_heal(config, quiet: bool = False) -> tuple[str, str]:
     healthy_ips: list[str] = []
     healthy_info: list[tuple[str, float]] = []
     failed_ips: list[tuple[str, str]] = []
+    geo_blocked_ips: list[str] = []
 
     for ip in cur_ips:
         alive, lat, detail = test_ip_with_retries(
@@ -1051,12 +1319,20 @@ def check_and_heal(config, quiet: bool = False) -> tuple[str, str]:
             timeout=config.check_timeout,
             retries=config.check_retries,
             delay=config.check_retry_delay,
+            geo_check_domain=geo_domain,
+            geo_check_strict=geo_strict,
+            deny_ips=deny_ips,
         )
         if alive:
             healthy_ips.append(ip)
             healthy_info.append((ip, lat))
         else:
             failed_ips.append((ip, detail))
+            if "Геоблок выхода" in detail:
+                geo_blocked_ips.append(ip)
+
+    if cache_path and geo_blocked_ips:
+        demote_sni_cache(cache_path, geo_blocked_ips)
 
     if not failed_ips and not missing_domains:
         if cache_path and healthy_ips:
@@ -1080,11 +1356,25 @@ def check_and_heal(config, quiet: bool = False) -> tuple[str, str]:
             print("[!] В hosts отсутствуют записи для части доменов. Обновление маршрутов...")
 
     candidates, res_info = get_candidate_ips(config, target_domains[0])
-    combined_cands = list(dict.fromkeys(candidates + [ip for ip in healthy_ips if not is_google_ip(ip)]))
+    combined_cands = list(
+        dict.fromkeys(
+            ip
+            for ip in (candidates + healthy_ips)
+            if not is_google_ip(ip) and ip not in deny_set
+        )
+    )
     if not combined_cands:
         return "FAILED", f"Не удалось получить узлы для замены: {res_info.summary}"
 
-    ranked = rank_ips(combined_cands, target_domains, port=config.check_port, timeout=config.check_timeout)
+    ranked = rank_ips(
+        combined_cands,
+        target_domains,
+        port=config.check_port,
+        timeout=config.check_timeout,
+        geo_check_domain=geo_domain,
+        geo_check_strict=geo_strict,
+        deny_ips=deny_ips,
+    )
     if not ranked:
         return "FAILED", f"Ни один из найденных узлов ({', '.join(combined_cands)}) не прошёл строгую проверку SNI/API"
 

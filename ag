@@ -43,7 +43,13 @@ def _print_dns_results(res_info, indent="      "):
         srv = r["server"]
         tag = "DoH" if r.get("doh") else ("DoT" if r.get("dot") else "DNS")
         filtered = r.get("filtered_google_ips") or []
-        filtered_note = f" (отброшены Google IP: {', '.join(filtered)})" if filtered else ""
+        filtered_denied = r.get("filtered_denied_ips") or []
+        notes = []
+        if filtered:
+            notes.append(f"отброшены Google IP: {', '.join(filtered)}")
+        if filtered_denied:
+            notes.append(f"отброшены deny_ips: {', '.join(filtered_denied)}")
+        filtered_note = f" ({'; '.join(notes)})" if notes else ""
         if r["ips"]:
             ip_desc = f" ({r['dns_ip']})" if r.get("dns_ip") and r["dns_ip"] != srv else ""
             print(f"{indent}{C_GREEN}[✓]{C_RESET} {tag} {srv}{ip_desc}: получено {len(r['ips'])} IP ({', '.join(r['ips'])}){filtered_note}")
@@ -57,6 +63,9 @@ def _print_dns_results(res_info, indent="      "):
     all_filtered = getattr(res_info, "filtered_google_ips", None) or []
     if all_filtered:
         print(f"{indent}{C_YELLOW}[!]{C_RESET} Отброшены адреса Google: {', '.join(all_filtered)}")
+    all_denied = getattr(res_info, "filtered_denied_ips", None) or []
+    if all_denied:
+        print(f"{indent}{C_YELLOW}[!]{C_RESET} Отброшены адреса из deny_ips: {', '.join(all_denied)}")
 
 
 def cmd_on(args, cfg: Config):
@@ -99,9 +108,10 @@ def cmd_on(args, cfg: Config):
     cands, res_info = network.get_candidate_ips(cfg, dom)
     _print_dns_results(res_info, indent="      ")
 
+    deny_set = set(getattr(cfg, "deny_ips", None) or [])
     active_non_google = [
         ip for ip in dict.fromkeys(ip for ip, _ in system.get_active_entries())
-        if not network.is_google_ip(ip)
+        if not network.is_google_ip(ip) and ip not in deny_set
     ]
     cands = list(dict.fromkeys(cands + active_non_google))
 
@@ -114,8 +124,19 @@ def cmd_on(args, cfg: Config):
     # 4. Check & rank working SNI
     dom_label = ", ".join(cfg.domains)
     print(f"{C_BOLD}[4/5] Строгая TLS SNI/API-проверка узлов ({dom_label}:{cfg.check_port})...{C_RESET}")
-    all_results = network.check_all_ips(cands, cfg.domains, port=cfg.check_port, timeout=cfg.check_timeout)
+    all_results = network.check_all_ips(
+        cands,
+        cfg.domains,
+        port=cfg.check_port,
+        timeout=cfg.check_timeout,
+        geo_check_domain=cfg.geo_check_domain,
+        geo_check_strict=cfg.geo_check_strict,
+        deny_ips=cfg.deny_ips,
+    )
     working = [r for r in all_results if r["ok"]]
+    geo_blocked_ips = [r["ip"] for r in all_results if r.get("geo_blocked")]
+    if geo_blocked_ips:
+        network.demote_sni_cache(cfg.sni_cache_path, geo_blocked_ips)
 
     for r in all_results:
         tag = f"{C_GREEN}[SNI OK]{C_RESET}" if r["ok"] else f"{C_RED}[OFFLINE]{C_RESET}"
@@ -197,7 +218,14 @@ def cmd_status(args, cfg: Config):
             })
         else:
             alive, lat, detail = network.test_ip_with_retries(
-                ip, target_domains, port=cfg.check_port, timeout=cfg.check_timeout, retries=1
+                ip,
+                target_domains,
+                port=cfg.check_port,
+                timeout=cfg.check_timeout,
+                retries=1,
+                geo_check_domain=cfg.geo_check_domain,
+                geo_check_strict=cfg.geo_check_strict,
+                deny_ips=cfg.deny_ips,
             )
             safe_detail = detail.replace("\r", " ").replace("\n", " ").strip()
             nodes_info.append({
@@ -269,7 +297,18 @@ def cmd_nodes(args, cfg: Config):
 
     dom_label = ", ".join(cfg.domains)
     print(f"\n{C_BOLD}TLS SNI-проверка {len(all_ips)} узлов ({dom_label}:{cfg.check_port}):{C_RESET}\n")
-    res = network.check_all_ips(all_ips, cfg.domains, port=cfg.check_port, timeout=cfg.check_timeout)
+    res = network.check_all_ips(
+        all_ips,
+        cfg.domains,
+        port=cfg.check_port,
+        timeout=cfg.check_timeout,
+        geo_check_domain=cfg.geo_check_domain,
+        geo_check_strict=cfg.geo_check_strict,
+        deny_ips=cfg.deny_ips,
+    )
+    geo_blocked_ips = [r["ip"] for r in res if r.get("geo_blocked")]
+    if geo_blocked_ips:
+        network.demote_sni_cache(cfg.sni_cache_path, geo_blocked_ips)
     working_non_google = [r["ip"] for r in res if r["ok"] and not network.is_google_ip(r["ip"])]
     if working_non_google:
         network.record_sni_cache(
